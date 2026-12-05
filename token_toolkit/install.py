@@ -3,6 +3,7 @@
     token-toolkit install PROJECT [--profile cad] [--force] [--dry-run] [--no-claude-md]
     token-toolkit update PROJECT [--force]
     token-toolkit uninstall PROJECT [--purge]
+    token-toolkit workspace DIR [--uninstall]
     token-toolkit profiles
 
 Everything is copied into the project (.claude/...), so the project needs neither this package nor network
@@ -26,6 +27,9 @@ PROFILES = PKG / "profiles"
 START = "<!-- tkit:start"
 END = "<!-- tkit:end -->"
 HOOK_MARK = ".claude/tkit/bin/hook"
+# permission rules of earlier versions, removed on update: `Bash(tkit *)` also pre-approved `tkit run`, i.e. every
+# command in .claude/tkit.toml
+LEGACY_RULES = ["Bash(tkit *)", "Bash(sh .claude/tkit/bin/tkit *)"]
 MANIFEST = ".claude/tkit/manifest.json"
 
 
@@ -99,7 +103,9 @@ def merge_settings(proj: Path, w: Writer, remove: bool = False):
             hooks[event] = groups
         else:
             del hooks[event]
-    allow = [a for a in data.get("permissions", {}).get("allow", []) if a not in frag["permissions"]["allow"]]
+    perms = data.get("permissions", {})
+    rules = {kind: [a for a in perms.get(kind, []) if a not in frag["permissions"].get(kind, []) and a not in LEGACY_RULES]
+             for kind in ("allow", "ask")}
     env = data.get("env", {})
     if remove:
         for k, v in frag["env"].items():
@@ -108,7 +114,8 @@ def merge_settings(proj: Path, w: Writer, remove: bool = False):
     else:
         for event, groups in frag["hooks"].items():
             hooks.setdefault(event, []).extend(groups)
-        allow += frag["permissions"]["allow"]
+        for kind in rules:
+            rules[kind] += frag["permissions"].get(kind, [])
         for k, v in frag["env"].items():
             env.setdefault(k, v)
     for key, val in (("hooks", hooks), ("env", env)):
@@ -116,12 +123,13 @@ def merge_settings(proj: Path, w: Writer, remove: bool = False):
             data[key] = val
         else:
             data.pop(key, None)
-    if allow:
-        data.setdefault("permissions", {})["allow"] = allow
-    elif "permissions" in data:
-        data["permissions"].pop("allow", None)
-        if not data["permissions"]:
-            del data["permissions"]
+    for kind, vals in rules.items():
+        if vals:
+            data.setdefault("permissions", {})[kind] = vals
+        elif kind in data.get("permissions", {}):
+            data["permissions"].pop(kind)
+    if "permissions" in data and not data["permissions"]:
+        del data["permissions"]
     if json.dumps(data, sort_keys=True) != before:
         w.write(path, json.dumps(data, indent=2) + "\n",
                 f"{'cleaned' if remove else 'merged'} .claude/settings.json (hooks, permissions, env)")
@@ -284,8 +292,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("project", nargs="?", default=".")
     sp.add_argument("--purge", action="store_true", help="also remove .claude/tkit.toml")
     sp.add_argument("--dry-run", action="store_true")
+    sp = sub.add_parser("workspace", help="hooks for a folder that holds several repositories with tkit")
+    sp.add_argument("dir", nargs="?", default=".")
+    sp.add_argument("--uninstall", action="store_true")
     sub.add_parser("profiles", help="list the profiles")
     a = ap.parse_args(argv)
+    if a.cmd == "workspace":
+        return subprocess.run([sys.executable, str(CORE / "tkit" / "tkit.py"), "workspace",
+                               "uninstall" if a.uninstall else "install", str(Path(a.dir).resolve())]).returncode
     if a.cmd == "profiles":
         for p in available_profiles():
             first = (PROFILES / p / "profile.toml").read_text(encoding="utf-8").splitlines()[0].lstrip("# ")
