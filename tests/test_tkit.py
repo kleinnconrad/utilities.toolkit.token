@@ -645,3 +645,67 @@ def test_hard_searches_go_to_the_main_model(proj: Path):
     assert "`deep-search` (main model)" in block and "Needs deep-search" in block
     doctor = tkit(proj, "doctor")
     assert "deep-search (main model, no CLAUDE.md)" in doctor and "Explore (haiku, no CLAUDE.md)" in doctor
+
+
+# ------------------------------------------------------------------------------------------------- 1.4: cost of refusals
+def _transcript(path: Path, context: int) -> Path:
+    """A Claude Code transcript whose last request carried `context` tokens (mostly read from the prompt cache)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    usage = {"input_tokens": 3, "cache_creation_input_tokens": 500, "cache_read_input_tokens": context - 603,
+             "output_tokens": 100}
+    path.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+                    + json.dumps({"type": "assistant", "requestId": "r1", "message": {"usage": usage}}) + "\n")
+    return path
+
+
+def test_bash_guard_heredocs_redirects_and_newlines(proj: Path):
+    n = iter(range(100))                                             # a new session each: no passes carried over
+    bash = lambda c: hook(proj, "pre-tool", {"session_id": f"b{next(n)}", "tool_name": "Bash",
+                                             "tool_input": {"command": c}})
+    # the body of a here-document is text for a program, not a file it shows
+    assert bash("cat > notes.md <<'EOF'\nsee scripts/params.py\ncat scripts/params.py\nEOF") is None
+    assert bash("python3 - <<EOF\nprint(open('scripts/params.py').read())\nEOF") is None
+    assert bash("cat <<-END\n\tcat scripts/params.py\n\tEND\nls") is None
+    # output into a file never reaches the context
+    assert bash("cat scripts/params.py > /tmp/copy.py") is None
+    assert bash("cat scripts/params.py >>/tmp/copy.py") is None
+    assert bash("cat scripts/params.py &> /tmp/copy.py") is None
+    assert denied(bash("cat scripts/params.py 2>/dev/null"))       # stderr only: the file is still printed
+    # a newline separates commands like `;`, and `cat < file` shows the file
+    assert denied(bash("cd scripts\ncat params.py"))
+    assert denied(bash("cat < scripts/part.py\ncat < scripts/params.py"))
+    assert denied(bash("sleep 1 & cat scripts/params.py 2>&1"))
+
+
+def test_refusals_weighed_against_the_context(proj: Path):
+    big = proj / "scripts" / "big.py"
+    big.write_text("".join(f"def f{i}():\n    return {i}  # {'x' * 40}\n" for i in range(700)))  # ~52 KB
+    tr = proj / "transcripts" / "s2.jsonl"
+    data = lambda sid, agent=None, **ti: {"session_id": sid, "tool_name": "Read", "transcript_path": str(tr),
+                                          "tool_input": {"file_path": str(big), **ti},
+                                          **({"agent_id": agent} if agent else {})}
+    # small context: reading half of the file is worth one more request
+    _transcript(tr, 20_000)
+    assert denied(hook(proj, "pre-tool", data("s2")))
+    # large context: the extra request costs more than the tokens it would save - the read goes through
+    _transcript(tr, 400_000)
+    assert hook(proj, "pre-tool", data("s3")) is None
+    assert denied(hook(proj, "pre-tool", data("s3")))               # re-reading 15k tokens still costs more
+    small = {**data("s3"), "tool_input": {"file_path": str(proj / "scripts" / "part.py")}}
+    assert hook(proj, "pre-tool", small) is None
+    assert hook(proj, "pre-tool", small) is None                     # re-reading a small file costs less
+    # a subagent is weighed by its own transcript (<session>/subagents/agent-<id>.jsonl)
+    _transcript(tr.with_suffix("") / "subagents" / "agent-sub1.jsonl", 20_000)
+    assert denied(hook(proj, "pre-tool", data("s3", "sub1")))
+    # no transcript (or no usage in it): refuse as before
+    assert denied(hook(proj, "pre-tool", {**data("s4"), "transcript_path": str(proj / "missing.jsonl")}))
+    # weigh_refusals = false: always refuse
+    toml = proj / ".claude" / "tkit.toml"
+    toml.write_text(toml.read_text().replace("[guards]\n", "[guards]\nweigh_refusals = false\n"))
+    assert denied(hook(proj, "pre-tool", data("s5")))
+    bash = {"session_id": "s6", "tool_name": "Bash", "transcript_path": str(tr),
+            "tool_input": {"command": "cat scripts/big.py"}}
+    assert denied(hook(proj, "pre-tool", bash))
+    toml.write_text(toml.read_text().replace("weigh_refusals = false\n", ""))
+    bash["session_id"] = "s7"
+    assert hook(proj, "pre-tool", bash) is None                      # large context: cat goes through

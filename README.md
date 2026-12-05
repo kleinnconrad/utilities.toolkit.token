@@ -44,7 +44,7 @@ Measured on prototyping.rc.leanbuild (20 Python files, 4,200 lines; tokens estim
 | orientation at session start | Claude lists folders and opens files; all of `scripts/` is ~73k tokens | the map is injected: ~1.1k tokens |
 | "where is `KP_X` set, who uses it?" | open `params.py`: ~15k tokens, then grep | `tkit find KP_X`: ~440 tokens (definition, its comment, 26 uses) |
 | a part of a big file | the whole file | outline ~760 tokens, then only the lines needed |
-| reading an unchanged file again | full price again | refused once: "still in your context" |
+| reading an unchanged file again | full price again | refused once, if the file is worth more than the extra request: "still in your context" |
 | a STEP export | thousands of lines | `tkit info`: solids, products, extent in ~225 tokens |
 | "what is in this 72 MB data file?" (dataset.politics.germany, `data` profile) | `head`, Python one-liners, guesses | `tkit info`: 172,677 records, 16 fields with fill rate, ranges and frequent values in ~400 tokens (3 s) |
 | a content search for a name in a repo with a `data/` folder | every matching record line (one line = one record) | refused once: "narrow it to the code"; data questions go to `data-probe` |
@@ -156,12 +156,33 @@ something it really needs.
 
 | guard | refuses | Claude gets instead |
 |---|---|---|
-| large file | a whole-file `Read` of a text file over `large_file_lines` (300) | the file's outline with line ranges |
-| duplicate read | re-reading a file (or range) that is unchanged since this agent read it | "still in your context" |
+| large file | a whole-file `Read` of a text file over `large_file_lines` (300), if it pays (see below) | the file's outline with line ranges |
+| duplicate read | re-reading a file (or range) that is unchanged since this agent read it, if it pays | "still in your context" |
 | artifacts | `Read`, `cat`, `Grep` content of STEP/STL/DXF/..., data files (`artifact_globs`) | "`tkit info FILE`" (a `Read` with `limit` <= 200, `head -n`, a Grep with `head_limit` <= 20 and any text file under 4 KB pass) |
 | data folders | a content `Grep` whose scope includes a folder of artifact globs (e.g. the whole repo with `data/`), refused once | "narrow it to the code: path `src`, glob `*.py` or `!data/**`" |
-| big `cat` | `cat`, `less`, ... of a large text file as the last stage of a command | the outline |
+| big `cat` | `cat`, `less`, ... of a large text file as the last stage of a command, if it pays; the body of a here-document and output into a file (`> f`, `&> f`) don't count | the outline |
 | target command | running a configured target's command by hand | "`tkit run NAME`" |
+
+**A refusal is weighed against its cost.** A refusal is not free: Claude answers it with one more request, and
+every request re-reads the whole context from the prompt cache at 0.1 x the input price. In a session with 230k
+tokens of context, one refusal costs about 23k input tokens, which is more than most files it keeps out. A token
+that does get into the context is written to the cache once (2 x, 1-hour cache) and then re-read with each later
+request (0.1 x each). The large file, duplicate read and big `cat` guards therefore read the size of the agent's
+context from the session transcript (the `usage` of its last request) and refuse only if
+
+```
+saving x (2 + 0.1 x expected_requests)  >  0.1 x context  +  refusal x (2 + 0.1 x expected_requests)
+```
+
+`saving` is the part of the file Claude would not read (half the file for a large file, the whole range for a
+duplicate read), `refusal` is the length of the refusal text, `expected_requests` (20) is the number of requests
+that still follow. Example with a 52 KB file (~15k tokens): at 20k context the large file guard refuses, at 400k it
+lets the read through. Without a transcript (or with `weigh_refusals = false`) every guard refuses as before. The
+artifact and data folder guards are not weighed: a STEP or data file costs far more than any request.
+
+Measured on a CAD session of prototyping.rc.speedrun (about 120 requests, context 80k to 348k tokens per request):
+the two refusals of that session cost about 10k and 30k input tokens each; a picture Claude looks at costs only
+about 1-1.5k tokens, so there is no guard for pictures.
 
 The duplicate-read ledger is kept per session and per agent: a subagent starts with an empty context, so it may read
 what the main conversation already read. Compaction or `/clear` resets the main conversation's ledger, because
@@ -294,6 +315,8 @@ large_file_lines = 300        # whole-file Read of a longer file: refused once, 
 duplicate_reads = true        # re-reading an unchanged file: refused once
 artifacts = true              # raw reads of artifact_globs: refused
 direct_target_commands = true # running a target's command by hand: refused once
+weigh_refusals = true         # large file, duplicate read and big cat guards refuse only if it pays (see Guards)
+expected_requests = 20        # requests that still follow in a session (value of a token kept out of the context)
 small_read_lines = 200        # a Read with limit <= this passes the artifact guard
 small_grep_lines = 20         # a content Grep with head_limit <= this passes the artifact guards
 small_artifact_bytes = 4096   # a text artifact up to this size (no NUL bytes, UTF-8) is read like any file
@@ -446,9 +469,11 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
 - **Pickles.** The `ml` profile reads pickle files opcode by opcode and never loads them; `data-probe` is told not
   to load pickles the project did not create. Its warning on references such as `os.system` or `eval` is a hint, not
   a check: a crafted pickle can hide them, so the summary says so when it finds none.
-- **Refusals cost a turn.** A guard refuses once with an outline or a hint; a repeated call goes through. A refusal
-  says "still in your context" only for files this agent read unchanged; Claude Code can drop old tool results
-  without telling hooks, so the escape (repeat the call) stays necessary.
+- **Refusals cost a turn.** A guard refuses once with an outline or a hint; a repeated call goes through. The extra
+  request re-reads the whole context (about 0.1 x its size in input tokens); the large file, duplicate read and big
+  `cat` guards weigh this and let a call through when the refusal would cost more. A refusal says "still in your
+  context" only for files this agent read unchanged; Claude Code can drop old tool results without telling hooks,
+  so the escape (repeat the call) stays necessary.
 - **Cheaper models answer.** Explore and task-runner run on Haiku, data-probe, doc-sync and change-reviewer on
   Sonnet, and `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` sets the default for other subagents. Hard searches go to
   `deep-search` on the main model (see "Subagents and models"), but Claude decides which search is hard: if an answer looks
@@ -467,7 +492,10 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
   escape covers that.
 - `find` and `impact` resolve imports statically: dynamic imports and `sys.path` tricks outside the source dirs
   are not followed. `inputs` globs cover what the closure misses.
-- Token figures are estimates (bytes / 3.5 for text, Claude's image formula for pictures).
+- Token figures are estimates (bytes / 3.5 for text, Claude's image formula for pictures). The weighing of refusals
+  assumes the 1-hour prompt cache and that Claude reads about half of a large file after a refusal.
+- The big `cat` guard reads the command with a shell-like parser (quotes, `|`, `&&`, `;`, `&`, newlines, `cd`,
+  here-documents, redirections). Subshells, `$(...)`, variables and aliases are not followed.
 - The kit adds about 2k tokens to each session. It pays off from the first avoided whole-file read.
 
 ## Developing this repo
