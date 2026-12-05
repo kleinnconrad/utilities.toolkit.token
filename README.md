@@ -14,7 +14,7 @@ You install it once per project and commit the result. From then on Claude Code:
 4. **runs builds and tests through a wrapper** that skips them when nothing they depend on changed, and returns a
    summary plus what changed in the results, with the full log on disk;
 5. **hands searching, running and doc chores to subagents on Haiku and Sonnet**, so the main model (Opus) spends its
-   tokens on design decisions.
+   tokens on design decisions; hard searches, the ones that need judgment, go to a subagent on the main model.
 
 Everything is plain Python (standard library, 3.11+) and Markdown, copied into the project. Nothing has to be
 installed on the machine that runs Claude Code, so it works the same locally, in a Codespace and in Claude Code on
@@ -55,8 +55,8 @@ Measured on prototyping.rc.leanbuild (20 Python files, 4,200 lines; tokens estim
 | searching, running builds | done by the main model in the main context | Haiku subagents; only their summary comes back |
 | a 31 kB CLAUDE.md | ~8.9k tokens in every session and every subagent | cheap subagents skip it (`omitClaudeMd`); `/slim-claude-md` splits it into a core plus rules that load only with their files |
 
-The toolkit's own cost is about 2k tokens per session: the CLAUDE.md block (~520, ~150 more per profile), the map
-(~1.1k) and the descriptions of five or six subagents.
+The toolkit's own cost is about 2k tokens per session: the CLAUDE.md block (~630, ~150 more per profile), the map
+(~1.1k) and the descriptions of six or seven subagents.
 
 ## Install
 
@@ -101,7 +101,7 @@ CLAUDE.md                          + a managed block (between <!-- tkit:start --
 │   ├── bin/tkit, bin/hook         launchers that find a Python
 │   ├── profiles/<name>.py, .toml  the profiles' plugins and defaults
 │   └── manifest.json              what was installed, to update and uninstall cleanly
-├── agents/                        Explore, task-runner, doc-sync, change-reviewer (+ cad-visual-check, data-probe)
+├── agents/                        Explore, deep-search, task-runner, doc-sync, change-reviewer (+ cad-visual-check, data-probe)
 ├── skills/                        tkit-tune, slim-claude-md (+ cad-release)
 └── cache/tkit/                    index, logs, results, ledgers (gitignored)
 ```
@@ -200,7 +200,8 @@ the main context and run on a cheaper model
 | who | model | CLAUDE.md | does |
 |---|---|---|---|
 | main conversation | your choice (default Opus, medium effort) | yes | design decisions, edits to the code |
-| `Explore` | Haiku, low effort | no | searches. It replaces the built-in Explore, which runs on Opus with a subscription |
+| `Explore` | Haiku, low effort | no | locating: where a name is defined or used, which files do X. It replaces the built-in Explore, which runs on Opus with a subscription |
+| `deep-search` | main model (`inherit`) | no | hard searches that need judgment: how or why something works, the cause of a bug |
 | `task-runner` | Haiku, low effort | no | `tkit run` / `publish`, reads logs on failure, reports in <= 12 lines |
 | `doc-sync` | Sonnet, low effort | yes (doc rules) | brings READMEs, tables and numbers in line with a change |
 | `change-reviewer` | Sonnet | yes | independent review of the diff against the requirements |
@@ -211,6 +212,15 @@ the main context and run on a cheaper model
 Claude picks a subagent by its description; the CLAUDE.md block tells it which one is for what. Each one is told
 to answer briefly, because what a subagent returns lands in the main context. `/usage` shows which subagents use
 what share of your usage.
+
+Searches are split by what they need. Locating something - where `KP_X` is set, which files import `params`, what
+a file contains - is mechanical: `tkit find` and `tkit outline` do most of it, and Haiku is enough. A hard search
+needs judgment: why the build reports an overlap, how a value flows from the config into a record, where a
+behaviour comes from when no name is known, whether two places agree. A small model answers those with confidence
+and often wrong, so they go to `deep-search`, which runs on the main model (`model: inherit` wins over
+`CLAUDE_CODE_SUBAGENT_MODEL`), or Claude does them itself with the look-ups. Explore ends its answer with
+`Needs deep-search: ...` when a question it was given needs judgment, and the CLAUDE.md block tells Claude to pass
+it on.
 
 ### 7. Skills (you start them)
 
@@ -362,7 +372,7 @@ A profile adds what one kind of project needs on top of the generic core. All pr
 | artifacts never read raw | none | STEP, STL, 3MF, DXF, DWG, BREP, IGES, OBJ, PLY, GLB, FCStd, ... | `data/**` (JSON, JSONL, CSV, XML, ...), Parquet, Feather, SQLite, DuckDB, XLSX, HDF5, archives | pickle, joblib, torch, ONNX, Keras, NumPy, safetensors, `mlruns/`, `wandb/` |
 | publish compares | bytes, JSON values | STEP without timestamp and style order, DXF without dates and GUIDs | | |
 | `init` guesses | `tests` target (pytest; inputs: tests, code, config, README if the tests read it), `lint` target (ruff) | a target per `build*.py` / `export*.py`, success line from its print | notes on data folders outside `data/` | notes on training and evaluation scripts |
-| subagents | Explore, task-runner, doc-sync, change-reviewer | cad-visual-check | data-probe | |
+| subagents | Explore, deep-search, task-runner, doc-sync, change-reviewer | cad-visual-check | data-probe | |
 | skills | tkit-tune, slim-claude-md | cad-release | | |
 
 ### Adding a profile
@@ -440,8 +450,11 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
   says "still in your context" only for files this agent read unchanged; Claude Code can drop old tool results
   without telling hooks, so the escape (repeat the call) stays necessary.
 - **Cheaper models answer.** Explore and task-runner run on Haiku, data-probe, doc-sync and change-reviewer on
-  Sonnet, and `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` sets the default for other subagents. For a hard search or review
-  ask for a general-purpose subagent on the main model, or change `model:` in `.claude/agents/*.md`.
+  Sonnet, and `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` sets the default for other subagents. Hard searches go to
+  `deep-search` on the main model (see "Subagents and models"), but Claude decides which search is hard: if an answer looks
+  wrong, ask for `deep-search` by name. For a review on the main model, change `model:` in
+  `.claude/agents/change-reviewer.md` to `inherit`. `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` overrides every `model:`
+  field, `inherit` included.
 - **Stale results.** A target is skipped when its inputs are unchanged. Its inputs are the import closure and the
   `inputs` globs; a file a target reads that is in neither (data, a template) must be added to `inputs`, or the
   target answers "up to date" after a change. Globs skip ignored folders (`out`, `build`, `__pycache__`, ...) unless

@@ -633,3 +633,15 @@ def test_data_info_edge_cases(dproj: Path):
 def test_ml_info_flags_python2_builtins(dproj: Path):
     (dproj / "old.pkl").write_bytes(b"c__builtin__\neval\n(Vprint(1)\ntR.")
     assert "WARNING" in tkit(dproj, "info", "old.pkl")
+
+
+def test_hard_searches_go_to_the_main_model(proj: Path):
+    agents = proj / ".claude" / "agents"
+    deep = agents / "deep-search.md"
+    assert "model: inherit" in deep.read_text()  # wins over CLAUDE_CODE_SUBAGENT_MODEL=sonnet
+    explore = (agents / "Explore.md").read_text()
+    assert "model: haiku" in explore and "Needs deep-search:" in explore and "how does X work" not in explore
+    block = (proj / "CLAUDE.md").read_text()
+    assert "`deep-search` (main model)" in block and "Needs deep-search" in block
+    doctor = tkit(proj, "doctor")
+    assert "deep-search (main model, no CLAUDE.md)" in doctor and "Explore (haiku, no CLAUDE.md)" in doctor
