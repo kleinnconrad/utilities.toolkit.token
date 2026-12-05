@@ -709,3 +709,132 @@ def test_refusals_weighed_against_the_context(proj: Path):
     toml.write_text(toml.read_text().replace("weigh_refusals = false\n", ""))
     bash["session_id"] = "s7"
     assert hook(proj, "pre-tool", bash) is None                      # large context: cat goes through
+
+
+def test_refusals_weighed_at_the_models_cache_price(proj: Path):
+    big = proj / "scripts" / "big.py"
+    big.write_text("".join(f"def f{i}():\n    return {i}  # {'x' * 40}\n" for i in range(700)))  # ~15k tokens
+    tr = proj / "transcripts" / "m.jsonl"
+    data = lambda sid: {"session_id": sid, "tool_name": "Read", "transcript_path": str(tr),
+                        "tool_input": {"file_path": str(big)}}
+    usage = {"input_tokens": 3, "cache_read_input_tokens": 399_000, "cache_creation_input_tokens": 997,
+             "output_tokens": 0, "cache_creation": {"ephemeral_1h_input_tokens": 997}}
+    tr.parent.mkdir(parents=True, exist_ok=True)
+    tr.write_text(json.dumps({"type": "assistant", "message": {"model": "claude-sonnet-4-6", "usage": usage}}) + "\n")
+    assert hook(proj, "pre-tool", data("p1")) is None                 # cache read 0.1 x input: the request costs more
+    tr.write_text(json.dumps({"type": "assistant", "message": {"model": "claude-fable-5-2", "usage": usage}}) + "\n")
+    assert denied(hook(proj, "pre-tool", data("p2")))                # cache read 0.025 x input: refusing pays
+
+
+# ------------------------------------------------------------------------------------------------- 1.5: tkit savings
+def _session(root: Path, proj: Path) -> Path:
+    """A fake Claude Code session: 10 main requests (Opus 5.5) with a refusal, a look-up and a task-runner subagent
+    (3 Sonnet 5.5 requests); the context is compacted before request 8."""
+    root.mkdir(parents=True)
+    main_u = {"input_tokens": 10, "cache_read_input_tokens": 100_000, "cache_creation_input_tokens": 1000,
+              "output_tokens": 200, "cache_creation": {"ephemeral_1h_input_tokens": 1000, "ephemeral_5m_input_tokens": 0}}
+    sub_u = {"input_tokens": 5, "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 2000,
+             "output_tokens": 300, "cache_creation": {"ephemeral_1h_input_tokens": 2000, "ephemeral_5m_input_tokens": 0}}
+    big = str(proj / "scripts" / "big.py")
+    calls = {1: ("t1", "Read", {"file_path": big}), 2: ("t2", "Read", {"file_path": big, "offset": 1, "limit": 50}),
+             3: ("t3", "Bash", {"command": "tkit show scripts/params.py WIDTH"}),
+             4: ("t4", "Agent", {"subagent_type": "task-runner", "prompt": "run box"}),
+             5: ("t5", "Bash", {"command": "cat > notes.md <<'EOF'\nsee scripts/params.py\nEOF"})}
+    results = {"t1": "PreToolUse:Read hook error: scripts/big.py has 1400 lines (~15.0k tokens). Read only the part "
+                     "you need. If you need the whole file, repeat the same Read and it will go through.",
+               "t2": "x" * 2000, "t3": "L20 WIDTH = 10.0", "t4": "box: PASS, 0 overlapping pairs" + "." * 300,
+               "t5": "PreToolUse:Bash hook error: scripts/params.py has 70 lines (~1.2k tokens). Read the part you "
+                     "need; repeat the command to print it all anyway."}
+    lines = [{"type": "attachment", "attachment": {"type": "hook_additional_context",
+                                                   "content": ["tkit map · boxproject\n" + "m" * 3500]}}]
+    for k in range(1, 11):
+        if k == 8:
+            lines.append({"type": "system", "subtype": "compact_boundary"})
+        content = [{"type": "text", "text": "ok"}]
+        if k in calls:
+            tid, name, inp = calls[k]
+            content.append({"type": "tool_use", "id": tid, "name": name, "input": inp})
+        lines.append({"type": "assistant", "requestId": f"r{k}", "timestamp": f"2026-12-05T10:{k:02d}:00Z",
+                      "message": {"id": f"m{k}", "model": "claude-opus-5-5", "usage": main_u, "content": content}})
+        if k in calls:
+            tid = calls[k][0]
+            lines.append({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": results[tid], "is_error": tid in ("t1", "t5")}]}})
+    f = root / "s-1.jsonl"
+    f.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    sub = root / "s-1" / "subagents"
+    sub.mkdir(parents=True)
+    sl = []
+    for k in range(1, 4):
+        sl.append({"type": "assistant", "message": {"id": f"a{k}", "model": "claude-sonnet-5-5", "usage": sub_u,
+                                                    "content": [{"type": "tool_use", "id": f"u{k}", "name": "Bash",
+                                                                 "input": {"command": "tkit run box"}}]}})
+        sl.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"u{k}",
+                                                            "content": "y" * 7000}]}})
+    (sub / "agent-x1.jsonl").write_text("\n".join(json.dumps(x) for x in sl) + "\n")
+    (sub / "agent-x1.meta.json").write_text(json.dumps({"agentType": "task-runner", "toolUseId": "t4",
+                                                        "model": "claude-sonnet-5-5"}))
+    return f
+
+
+def test_savings_report(proj: Path, tmp_path: Path):
+    (proj / "scripts" / "big.py").write_text("y = 1\n" * 1400)
+    tr = _session(tmp_path / "projects" / "boxproject", proj)
+    r = json.loads(tkit(proj, "savings", f"--dir={tr.parent}", "--json"))
+    main, sub = r["threads"]
+    assert (main["name"], main["requests"], sub["name"], sub["requests"]) == ("main", 10, "task-runner", 3)
+    # measured at API prices: Opus 5.5 $4 / $20 / cache read $0.20, Sonnet 5.5 $2 / $10 / $0.10 (1-hour writes x 2)
+    assert main["usd"] == pytest.approx(10 * (10 * 4 + 1000 * 8 + 100_000 * 0.2 + 200 * 20) / 1e6, abs=1e-4)
+    assert sub["usd"] == pytest.approx(3 * (5 * 2 + 2000 * 4 + 10_000 * 0.1 + 300 * 10) / 1e6, abs=1e-4)
+    assert r["spent_usd"] == pytest.approx(main["usd"] + sub["usd"], abs=1e-4) and r["compactions"] == 1
+    kinds = {(i["kind"], i["label"].split(":")[0]) for i in r["cost_items"]}
+    assert ("fixed", "session-start map") in kinds and sum(i["kind"] == "refusal" for i in r["cost_items"]) == 2
+    saves = {i["label"].split(":")[0]: i for i in r["saving_items"]}
+    big = saves["large file scripts/big.py"]                           # 15k refused, 2000 bytes read after it
+    assert big["tokens"] == pytest.approx(15_000 - 2000 / 3.5, abs=2) and big["usd"] > 0
+    assert saves["large file scripts/params.py"]["usd"] == 0             # a here-document, not a view of the file
+    assert "false refusal" in [i["label"] for i in r["saving_items"] if "params.py" in i["label"]
+                               and i["kind"] == "refusal"][0]
+    assert saves["show scripts/params.py WIDTH"]["tokens"] > 0         # a look-up instead of reading params.py
+    agent = [i for i in r["saving_items"] if i["kind"] == "subagent"][0]
+    assert agent["tokens"] == pytest.approx(3 * 7000 / 3.5 - 331 / 3.5, abs=2) and agent["usd"] > 0
+    # tokens kept out stop costing at the compaction: written by request 2, read by requests 3-7, gone from 8 on
+    i, cr = 4.0, 0.2
+    assert big["usd"] == pytest.approx(big["tokens"] * (i * 2 + cr * 5) / 1e6, rel=1e-3)
+    text = tkit(proj, "savings", f"--dir={tr.parent}")
+    assert "Spent (measured, API prices)" in text and "subagent" in text and "Net:" in text
+    listing = tkit(proj, "savings", f"--dir={tr.parent}", "--list")
+    assert "s-1" in listing and "saved (est.)" in listing
+    assert "no Claude Code transcripts" in tkit(proj, "savings", f"--dir={tmp_path / 'nothing'}")
+    (proj / ".claude" / "tkit.toml").write_text((proj / ".claude" / "tkit.toml").read_text()
+                                                + '\n[savings.prices]\n"claude-opus-5-5" = [8, 40, 0.4]\n')
+    r2 = json.loads(tkit(proj, "savings", f"--dir={tr.parent}", "--json"))
+    assert r2["threads"][0]["usd"] == pytest.approx(2 * main["usd"], abs=1e-4)
+
+
+def test_savings_and_weighing_survive_odd_input(proj: Path, tmp_path: Path):
+    d = tmp_path / "odd"
+    d.mkdir()
+    lines = ['not json', '[1, 2]', json.dumps({"type": "assistant", "message": {"content": [
+                 {"type": "tool_use", "name": "Bash"}]}}),                                   # no id, no usage yet
+             json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 5}}}),
+             json.dumps({"type": "assistant", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 5}}}),
+             json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "z",
+                 "content": [{"type": "text", "text": None}, {"type": "image", "source": {"data": "iVBORw0KGgo="}}]}]}})]
+    (d / "odd.jsonl").write_text("\n".join(lines) + "\n")
+    (d / "odd" / "subagents").mkdir(parents=True)
+    (d / "odd" / "subagents" / "agent-q.jsonl").write_text("")
+    (d / "odd" / "subagents" / "agent-q.meta.json").write_text("[1]")
+    r = json.loads(tkit(proj, "savings", f"--dir={d}", "--json"))
+    assert r["threads"][0]["requests"] == 2                            # requests without an id are all counted
+    toml = proj / ".claude" / "tkit.toml"
+    toml.write_text(toml.read_text() + '\n[savings.prices]\n"claude-opus-5-5" = [4, 20]\n"claude-x" = 5\n'
+                                       '"claude-z" = [0, 1, 1]\n')
+    assert json.loads(tkit(proj, "savings", f"--dir={d}", "--json"))["threads"] == r["threads"]  # bad prices ignored
+    big = proj / "scripts" / "big.py"
+    big.write_text("x = 1\n" * 400)
+    tr = d / "odd.jsonl"
+    out = tkit(proj, "hook", "pre-tool", env={"BASH_MAX_OUTPUT_LENGTH": "30k"}, stdin=json.dumps(
+        {"session_id": "o1", "tool_name": "Read", "transcript_path": str(tr), "tool_input": {"file_path": str(big)}}))
+    assert '"deny"' in out                                             # small context: the guard still works
+    assert not (proj / ".claude/cache/tkit/hook-errors.log").exists()

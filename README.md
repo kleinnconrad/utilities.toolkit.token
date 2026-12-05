@@ -23,6 +23,7 @@ the web.
 **Contents**
 
 - [What it saves](#what-it-saves)
+- [Measuring the savings: tkit savings](#measuring-the-savings-tkit-savings)
 - [Install](#install)
 - [How it works](#how-it-works)
 - [Using it day to day](#using-it-day-to-day)
@@ -57,6 +58,58 @@ Measured on prototyping.rc.leanbuild (20 Python files, 4,200 lines; tokens estim
 
 The toolkit's own cost is about 2k tokens per session: the CLAUDE.md block (~630, ~150 more per profile), the map
 (~1.1k) and the descriptions of six or seven subagents.
+
+## Measuring the savings: tkit savings
+
+`tkit savings` reads a finished (or running) session from the transcripts Claude Code writes anyway
+(`~/.claude/projects/<project path>/<session>.jsonl`, subagents in `<session>/subagents/`) and reports what it
+cost and what the toolkit cost and saved. It runs no hook and uses no model tokens: run it yourself, in a terminal or
+with `! tkit savings` at the Claude Code prompt. Asked of Claude, its report (~300 tokens) enters the context.
+
+```
+tkit savings · prototyping.rc.speedrun · session 687e4e08 · 2026-12-05 13:03 - 15:34 · 1 compaction(s)
+Spent (measured, API prices): $22.83
+  main             claude-opus-5-5       172 req  cache read 36.39M  cache write 820.2k  output 236.3k    $22.62
+  doc-sync         claude-sonnet-5-5       6 req  cache read  94.2k  cache write  24.1k  output   3.4k     $0.10
+  change-reviewer  claude-sonnet-5-5       5 req  cache read  80.1k  cache write  26.9k  output   3.5k     $0.11
+Toolkit cost (measured): $0.30
+  fixed        3 x    4.6k tok     $0.14
+  refusal      2 x     858 tok     $0.16
+Toolkit savings (estimated by rule): $0.71
+  look-up      3 x    1.9k tok     $0.04
+  refusal      2 x       0 tok     $0.00
+  subagent     2 x   13.7k tok     $0.67
+Net: $0.41 (+1.8% of spent). Savings are estimates (README: tkit savings); -v lists every item.
+```
+
+- `tkit savings` reports the newest session, `tkit savings ID` the session whose id starts with ID, `--list[=N]`
+  one line per session (10 newest), `-v` every item, `--json` the data. `--dir=PATH` names the transcript folder
+  (e.g. when the session was started in a parent folder of several repositories).
+- **Spent** is measured: every API request in the transcript with its input, cache write, cache read and output
+  tokens, at API prices of its model (table `PRICES` in `tkit.py`, as of 2026-11; `[savings.prices]` overrides it).
+  On a subscription plan this is what the same usage would cost on the API.
+- **Toolkit cost** is measured: the CLAUDE.md block and the subagent descriptions in every request, each injected
+  map until the next compaction, and each refusal: the extra request it causes (a cache read of the whole context
+  plus its output) and the refusal text in the context.
+- **Savings** are estimates. Nobody records what Claude would have done without the toolkit, so each item compares
+  what happened with a fixed rule:
+
+| item | without the toolkit (rule) | saved |
+|---|---|---|
+| refused large file read | Claude reads the whole file (at most 25k tokens with Read, 30k characters with Bash) | the file minus what Claude read about it in its next 8 calls; nothing if it repeated the call |
+| refused duplicate read | Claude reads the same range again | that range; nothing if it repeated the call |
+| refused artifact read | Claude reads it raw (same limits) | that minus what it read about it in its next 8 calls |
+| `tkit show`, `outline`, `info` | a Read of the whole file (at most 25k tokens) | the file minus the look-up's output; nothing if the file was read whole anyway |
+| `tkit find` | a content Grep for the name over the code and docs (at most 250 lines) | the Grep output minus the find output |
+| `tkit run` | the raw output of the command through Bash (the last log, at most 30k characters) | the log minus the summary |
+| a subagent of the toolkit | the main conversation does the same work: as many requests on its own context, the tool results stay in it | that minus what the subagent cost and its answer in the main context |
+
+A token kept out of the context is valued as written to the cache once and read by every later request until the
+end of the session or the next compaction, at the prices of that conversation's model. A refusal that an older
+guard got wrong (a file named only in a here-document) counts as cost without saving. Not estimated: what the
+session-start map saves (the exploration it replaces leaves no trace). Claude Code deletes transcripts after
+`cleanupPeriodDays` (30 days by default); in Claude Code on the web they disappear with the container, so run it
+before the session ends.
 
 ## Install
 
@@ -164,25 +217,27 @@ something it really needs.
 | target command | running a configured target's command by hand | "`tkit run NAME`" |
 
 **A refusal is weighed against its cost.** A refusal is not free: Claude answers it with one more request, and
-every request re-reads the whole context from the prompt cache at 0.1 x the input price. In a session with 230k
-tokens of context, one refusal costs about 23k input tokens, which is more than most files it keeps out. A token
-that does get into the context is written to the cache once (2 x, 1-hour cache) and then re-read with each later
-request (0.1 x each). The large file, duplicate read and big `cat` guards therefore read the size of the agent's
-context from the session transcript (the `usage` of its last request) and refuse only if
+every request re-reads the whole context from the prompt cache. A cache read costs `r` x the input price: 0.1 for
+older models, 0.05 for Opus 5.5 and Sonnet 5.5, 0.025 for Fable 5.2. With Opus 5.5 and 230k tokens of context, one
+refusal costs as much as 11.5k input tokens, which is more than many files it keeps out. A token that does get into
+the context is written to the cache once (2 x for the 1-hour cache, 1.25 x for 5 minutes) and then re-read with each
+later request (`r` x each). The large file, duplicate read and big `cat` guards therefore read the size and the model
+of the agent's context from the session transcript (the `usage` of its last request) and refuse only if
 
 ```
-saving x (2 + 0.1 x expected_requests)  >  0.1 x context  +  refusal x (2 + 0.1 x expected_requests)
+saving x (w + r x expected_requests)  >  r x context  +  refusal x (w + r x expected_requests)
 ```
 
 `saving` is the part of the file Claude would not read (half the file for a large file, the whole range for a
-duplicate read), `refusal` is the length of the refusal text, `expected_requests` (20) is the number of requests
-that still follow. Example with a 52 KB file (~15k tokens): at 20k context the large file guard refuses, at 400k it
-lets the read through. Without a transcript (or with `weigh_refusals = false`) every guard refuses as before. The
-artifact and data folder guards are not weighed: a STEP or data file costs far more than any request.
+duplicate read; at most what Read or Bash would return), `refusal` is the length of the refusal text, `w` the cache
+write price, `expected_requests` (20) the number of requests that still follow. Example with a 52 KB file (~15k
+tokens) and a model with `r` = 0.1: at 20k context the large file guard refuses, at 400k it lets the read through;
+with Fable 5.2 it still refuses at 400k. Without a transcript (or with `weigh_refusals = false`) every guard refuses
+as before. The artifact and data folder guards are not weighed: a STEP or data file costs far more than any request.
 
-Measured on a CAD session of prototyping.rc.speedrun (about 120 requests, context 80k to 348k tokens per request):
-the two refusals of that session cost about 10k and 30k input tokens each; a picture Claude looks at costs only
-about 1-1.5k tokens, so there is no guard for pictures.
+Measured with `tkit savings` on a CAD session of prototyping.rc.speedrun (172 requests, context 80k to 348k tokens):
+its two refusals cost $0.03 and $0.13; a picture Claude looks at costs only about 1-1.5k tokens, so there is no
+guard for pictures.
 
 The duplicate-read ledger is kept per session and per agent: a subagent starts with an empty context, so it may read
 what the main conversation already read. Compaction or `/clear` resets the main conversation's ledger, because
@@ -317,6 +372,9 @@ artifacts = true              # raw reads of artifact_globs: refused
 direct_target_commands = true # running a target's command by hand: refused once
 weigh_refusals = true         # large file, duplicate read and big cat guards refuse only if it pays (see Guards)
 expected_requests = 20        # requests that still follow in a session (value of a token kept out of the context)
+
+[savings.prices]              # tkit savings and the refusal weighing: $ per M tokens [input, output, cache read]
+"claude-opus-5-5" = [4, 20, 0.2]   # model id prefix; the built-in table holds the prices of 2026-11
 small_read_lines = 200        # a Read with limit <= this passes the artifact guard
 small_grep_lines = 20         # a content Grep with head_limit <= this passes the artifact guards
 small_artifact_bytes = 4096   # a text artifact up to this size (no NUL bytes, UTF-8) is read like any file
@@ -373,6 +431,7 @@ upkeep
   coverage OLD NEW...              every sentence/bullet of OLD present verbatim in NEW
   init [--profile=cad] [--write] [--force]
   hook session-start|pre-tool      used by Claude Code
+  savings [ID] [-v] [--list[=N]] [--json] [--dir=PATH]   cost and savings of a session, from its transcript
 workspace
   workspace install|uninstall [DIR]   hooks + launcher for a folder with several repositories
   workspace list [DIR]
@@ -470,8 +529,9 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
   to load pickles the project did not create. Its warning on references such as `os.system` or `eval` is a hint, not
   a check: a crafted pickle can hide them, so the summary says so when it finds none.
 - **Refusals cost a turn.** A guard refuses once with an outline or a hint; a repeated call goes through. The extra
-  request re-reads the whole context (about 0.1 x its size in input tokens); the large file, duplicate read and big
-  `cat` guards weigh this and let a call through when the refusal would cost more. A refusal says "still in your
+  request re-reads the whole context (0.025-0.1 x its size in input tokens, by model); the large file, duplicate
+  read and big `cat` guards weigh this and let a call through when the refusal would cost more. `tkit savings`
+  shows what each refusal cost. A refusal says "still in your
   context" only for files this agent read unchanged; Claude Code can drop old tool results without telling hooks,
   so the escape (repeat the call) stays necessary.
 - **Cheaper models answer.** Explore and task-runner run on Haiku, data-probe, doc-sync and change-reviewer on
@@ -493,10 +553,13 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
 - `find` and `impact` resolve imports statically: dynamic imports and `sys.path` tricks outside the source dirs
   are not followed. `inputs` globs cover what the closure misses.
 - Token figures are estimates (bytes / 3.5 for text, Claude's image formula for pictures). The weighing of refusals
-  assumes the 1-hour prompt cache and that Claude reads about half of a large file after a refusal.
+  assumes that Claude reads about half of a large file after a refusal. Prices are those of 2026-11; Haiku 5.5's
+  higher price for prompts over 100k tokens is not modelled.
+- `tkit savings` measures cost and usage; its savings are estimates by the rules in its section.
 - The big `cat` guard reads the command with a shell-like parser (quotes, `|`, `&&`, `;`, `&`, newlines, `cd`,
   here-documents, redirections). Subshells, `$(...)`, variables and aliases are not followed.
-- The kit adds about 2k tokens to each session. It pays off from the first avoided whole-file read.
+- The kit adds about 3k tokens to every request (its CLAUDE.md block, the subagent list, the map): $0.14 in the
+  172-request session above. `tkit savings` shows whether a session paid it back.
 
 ## Developing this repo
 
