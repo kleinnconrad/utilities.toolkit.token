@@ -13,6 +13,8 @@ import math
 import re
 import sqlite3
 import struct
+import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 
@@ -142,7 +144,8 @@ def _profile(records, what: str = "records") -> list[str]:
 
 # ------------------------------------------------------------------------------------------------- JSON
 def _record_lines(data: bytes):
-    """Records of a JSON array written one record per line ("[", "{...},", ..., "]"), parsed line by line."""
+    """Records of a JSON array written one record per line ("[", "{...},", ..., "]"), parsed line by line.
+    The first line is the "[" alone (checked by the caller)."""
     for line in data.split(b"\n")[1:]:
         line = line.strip().rstrip(b",")
         if line in (b"", b"]"):
@@ -174,7 +177,8 @@ def _collections(obj, path: str = "", depth: int = 0) -> list[tuple[str, list]]:
 
 
 def _json(data: bytes) -> list[str]:
-    if data[:1] == b"[" and data[1:16].lstrip()[:1] == b"{":
+    first, _, rest = data.partition(b"\n")
+    if first.strip() == b"[" and rest.lstrip()[:1] == b"{":
         try:
             return ["JSON array, one record per line"] + _profile(_record_lines(data))
         except ValueError:
@@ -238,13 +242,19 @@ def _csv(data: bytes) -> list[str]:
     head = [ln for ln in text[:65536].splitlines() if ln.strip()][:30]
     delim, _ncols, skip = _layout(head)
     stream = io.StringIO(text)
-    for _ in range(skip):
-        stream.readline()
+    passed = 0  # `skip` counts non-blank lines (as _layout saw them)
+    while passed < skip:
+        line = stream.readline()
+        if not line:
+            break
+        passed += bool(line.strip())
     rows = csv.reader(stream, delimiter=delim)
-    header = next(rows, [])
+    header = next((r for r in rows if any(c.strip() for c in r)), [])
 
     def records():
         for row in rows:
+            if not row:
+                continue  # a blank line
             yield {h or f"col{i}": _cast(row[i]) if i < len(row) else None for i, h in enumerate(header)}
 
     name = {",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe"}[delim]
@@ -384,15 +394,39 @@ def _xlsx(data: bytes) -> list[str]:
 
 
 def _sqlite(path: Path) -> list[str]:
-    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro&immutable=1", uri=True)
+    uri = "file:" + urllib.parse.quote(path.resolve().as_posix(), safe="/:")  # '#', '?' and '%' in the file name
+    note = ""
+    if path.with_name(path.name + "-wal").exists():  # immutable=1 would ignore the write-ahead log
+        try:
+            con = sqlite3.connect(f"{uri}?mode=ro", uri=True)
+            con.execute("select count(*) from sqlite_master").fetchone()
+        except sqlite3.Error:
+            con = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
+            note = "the write-ahead log (-wal) could not be read: recent writes may be missing"
+    else:
+        con = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
+    deadline = [0.0]
+    con.set_progress_handler(lambda: int(time.monotonic() > deadline[0]), 10000)  # stops a query after 3 s
     try:
-        tables = [r[0] for r in con.execute("select name from sqlite_master where type in ('table','view') order by name")]
-        out = [f"SQLite, {len(tables)} tables/views"]
-        for t in tables[:30]:
-            q = t.replace('"', '""')
+        rows = list(con.execute("select name, type from sqlite_master where type in ('table','view') order by name"))
+        out = [f"SQLite, {sum(t == 'table' for _, t in rows)} tables, {sum(t == 'view' for _, t in rows)} views"]
+        for name, kind in rows[:30]:
+            q = name.replace('"', '""')
             cols = [r[1] for r in con.execute(f'pragma table_info("{q}")')]
-            n = con.execute(f'select count(*) from "{q}"').fetchone()[0]
-            out.append("  " + _short(f"{t}: {n} rows; " + ", ".join(cols), 170))
+            if kind == "view":  # a view can be expensive or endless (WITH RECURSIVE): never counted
+                out.append("  " + _short(f"{name} (view): " + ", ".join(cols), 170))
+                continue
+            deadline[0] = time.monotonic() + 3.0
+            sql = 'select count(*) from "' + q + '"'
+            try:
+                n = f"{con.execute(sql).fetchone()[0]} rows"
+            except sqlite3.OperationalError:
+                n = "rows not counted (slow)"
+            out.append("  " + _short(f"{name}: {n}; " + ", ".join(cols), 170))
+        if len(rows) > 30:
+            out.append(f"  ... {len(rows) - 30} more")
+        if note:
+            out.append(note)
         return out
     finally:
         con.close()

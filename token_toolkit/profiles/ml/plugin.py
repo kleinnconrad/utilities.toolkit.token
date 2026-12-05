@@ -18,9 +18,11 @@ import zipfile
 import zlib
 from pathlib import Path
 
-# References that make a pickle run code when it is loaded (a model file never needs them)
+# References that make a pickle run code when it is loaded (a model file never needs them). __builtin__ is the
+# Python 2 name in protocol 0-2 pickles; pickle maps it to builtins.
 UNSAFE = re.compile(r"^(os|posix|nt|subprocess|sys|socket|shutil|importlib|runpy|pty|webbrowser|ctypes|code|"
-                    r"builtins\.(eval|exec|compile|open|__import__|getattr|setattr|globals|breakpoint|input))(\.|$)")
+                    r"(builtins|__builtin__)\.(eval|exec|execfile|compile|open|file|__import__|getattr|setattr|"
+                    r"delattr|globals|vars|breakpoint|input|reload))(\.|$)")
 
 
 def info(path: Path, data: bytes) -> list[str] | None:
@@ -110,6 +112,8 @@ def _pickle(data: bytes) -> list[str]:
     bad = sorted(k for k in refs if UNSAFE.match(k))
     if bad:
         out.append("WARNING: references code that runs on loading (" + ", ".join(bad) + "): do NOT load this file")
+    else:
+        out.append("no known dangerous reference found - not a proof of safety: load only pickles from a trusted source")
     if note:
         out.append(note)
     return out

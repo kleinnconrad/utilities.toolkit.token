@@ -38,7 +38,7 @@ try:
 except ImportError:  # Python < 3.11: hooks stay silent, the CLI says what is missing
     tomllib = None
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 sys.dont_write_bytecode = True  # loading profile plugins must not leave __pycache__ folders in .claude/tkit
 
 
@@ -83,6 +83,7 @@ DEFAULTS: dict = {
         "direct_target_commands": True,  # running a target's command by hand is refused once: use `tkit run`
         "small_read_lines": 200,       # a Read with limit <= this always passes the artifact guard
         "small_grep_lines": 20,        # a content Grep with head_limit <= this always passes the artifact guard
+        "small_artifact_bytes": 4096,  # a text artifact up to this size is read like any file (cheaper than info)
     },
     "map": {"inject": True, "max_files": 45, "max_chars": 6000, "recent_commits": 5},
     "summary": {"patterns": [r"(?i)\b(error|exception|traceback|fail(ed|ure|s)?|warn(ing)?|assert\w*)\b"],
@@ -293,7 +294,7 @@ def source_files() -> list[str]:
     for d in config()["project"]["source_dirs"]:
         for p in walk(ROOT / d, (".py",)):
             r = rel(p)
-            if r not in seen:
+            if r not in seen and not is_secret(r):
                 seen.append(r)
     return seen
 
@@ -303,7 +304,8 @@ def doc_files() -> list[str]:
     for g in config()["project"]["doc_globs"]:
         for p in sorted(ROOT.glob(g)):
             r = rel(p)
-            if p.is_file() and r not in seen and not any(_ignored_dir(part) for part in r.split("/")[:-1]):
+            if (p.is_file() and r not in seen and not is_secret(r)
+                    and not any(_ignored_dir(part) for part in r.split("/")[:-1])):
                 seen.append(r)
     return seen
 
@@ -416,6 +418,7 @@ def _jdesc(v) -> str:
     return short(json.dumps(v), 60)
 
 
+DATA_SCAN_MAX = 20_000  # files counted per data folder for the map at session start (the hook must stay fast)
 SCAN_JSON_MAX = 2_000_000  # bytes; larger JSON (data dumps) is not parsed for the index: `tkit info` summarises it
 
 
@@ -631,22 +634,26 @@ def data_dirs_summary() -> list[str]:
         base = ROOT / d
         if not base.is_dir():
             continue
-        n, size = 0, 0
+        n, size, capped = 0, 0, False
         for dp, dns, fns in os.walk(base):
             dns[:] = [x for x in dns if not _ignored_dir(x)]
+            prefix = os.path.relpath(dp, ROOT).replace(os.sep, "/")
             for f in fns:
-                rp = rel(Path(dp) / f)
-                if is_artifact(rp):
+                if is_artifact(f"{prefix}/{f}"):
                     n += 1
                     try:
-                        size += (Path(dp) / f).stat().st_size
+                        size += os.stat(os.path.join(dp, f)).st_size
                     except OSError:
                         pass
+            if n >= DATA_SCAN_MAX:
+                capped = True
+                break
         if not n:
             continue
         subs = sorted(x.name for x in base.iterdir() if x.is_dir() and not _ignored_dir(x.name))
         listed = (": " + ", ".join(subs[:14]) + (f" (+{len(subs) - 14})" if len(subs) > 14 else "")) if subs else ""
-        out.append(f"{d}/ {n} files, {size / 1e6:.0f} MB{listed}")
+        count = f"more than {n:,} files" if capped else f"{n} files, {size / 1e6:.0f} MB"
+        out.append(f"{d}/ {count}{listed}")
     return out
 
 
@@ -948,7 +955,14 @@ def cmd_info(args):
 
 
 # ===================================================================================================== 4. targets
+def plain_name(name: str) -> bool:
+    """A target or job name: letters, digits, '_', '-', '.' - never a path."""
+    return bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name or "")) and ".." not in name
+
+
 def state(name: str) -> dict:
+    if not plain_name(name):
+        return {}
     return read_json(CACHE / "targets" / f"{name}.json", {}) or {}
 
 
@@ -990,9 +1004,14 @@ def target_inputs(idx: Index, name: str) -> dict[str, str]:
     if script:
         py.append(script)
     for g in t.get("inputs", []):
+        fixed = 0  # leading folders the glob names literally: an input there counts even if the folder is ignored
+        for seg in g.split("/")[:-1]:
+            if any(c in seg for c in "*?["):
+                break
+            fixed += 1
         for p in sorted(ROOT.glob(g)):
             r = rel(p)
-            if not p.is_file() or any(_ignored_dir(part) for part in r.split("/")[:-1]):
+            if not p.is_file() or any(_ignored_dir(part) for part in r.split("/")[fixed:-1]):
                 continue  # __pycache__, .pytest_cache, ...: written by the run itself
             h = idx.digest(r)
             if h:
@@ -1247,10 +1266,13 @@ def _alive(pid: int) -> bool:
 
 
 def cmd_wait(args):
+    named = args[0] if args and not args[0].startswith("--") else ""
+    if named and not plain_name(named):
+        return print(f"{named}: not a job id")
     jobs = sorted((CACHE / "jobs").glob("*.json"))
     if not jobs:
         return print("no background job")
-    jp = CACHE / "jobs" / f"{args[0]}.json" if args and not args[0].startswith("--") else jobs[-1]
+    jp = CACHE / "jobs" / f"{named}.json" if named else jobs[-1]
     limit = next((float(a.split("=", 1)[1]) for a in args if a.startswith("--max=")), 540.0)
     t0 = time.time()
     done_path = jp.with_suffix(".done")
@@ -1297,7 +1319,12 @@ def cmd_log(args):
     st = state(args[0])
     if not st.get("log"):
         return print(f"{args[0]}: no log yet")
-    lines = (ROOT / st["log"]).read_text(encoding="utf-8", errors="replace").splitlines()
+    log = (ROOT / st["log"]).resolve()
+    try:
+        log.relative_to((CACHE / "logs").resolve())
+    except ValueError:
+        return print(f"{args[0]}: the recorded log is not in .claude/cache/tkit/logs - not shown")
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
     opt = {a.split("=", 1)[0]: a.split("=", 1)[1] for a in args[1:] if "=" in a}
     if "--grep" in opt:
         pat = re.compile(opt["--grep"])
@@ -1555,6 +1582,7 @@ def detect_config(profiles: list[str]) -> tuple[dict, list[str]]:
         test_text = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in walk(ROOT / tests[0], (".py",)))
         if "README" in test_text or ".md" in test_text:
             inputs.append("*.md")
+        inputs = list(dict.fromkeys(inputs))  # a config/ folder can also be a source folder
         cfg["targets"]["tests"] = {"cmd": f"{py} -m pytest -q", "inputs": inputs, "success": r"\d+ passed",
                                    "timeout": 1800}
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8", errors="replace") if (ROOT / "pyproject.toml").is_file() else ""
@@ -1562,7 +1590,7 @@ def detect_config(profiles: list[str]) -> tuple[dict, list[str]]:
         ruff = "uv run ruff" if py.startswith("uv ") else "poetry run ruff" if py.startswith("poetry ") else "ruff"
         lint_in = [f"{d}/**/*.py" for d in source_dirs if d != "."] + [f"{t}/**/*.py" for t in tests]
         lint_in += (["*.py"] if root_py else []) + [f for f in ("pyproject.toml", "ruff.toml", ".ruff.toml") if (ROOT / f).is_file()]
-        cfg["targets"]["lint"] = {"cmd": f"{ruff} check", "inputs": lint_in, "success": "All checks passed",
+        cfg["targets"]["lint"] = {"cmd": f"{ruff} check", "inputs": list(dict.fromkeys(lint_in)), "success": "All checks passed",
                                   "timeout": 300}
     for plug in plugins_for(profiles):
         fn = getattr(plug, "detect", None)
@@ -1654,12 +1682,21 @@ def _deny(reason: str) -> dict:
                                    "permissionDecisionReason": reason}}
 
 
+def native_path(s: str) -> str:
+    """A Git Bash path on Windows (/c/Users/x) as a Windows path (C:/Users/x); unchanged elsewhere."""
+    if os.name == "nt":
+        m = re.match(r"^/([a-zA-Z])(/|$)", s)
+        if m:
+            return f"{m.group(1).upper()}:/{s[3:]}"
+    return s
+
+
 def _in_project(path_str: str, base: str | None = None) -> tuple[Path, str] | None:
     """(path, project-relative path) of a tool argument inside this project; relative paths count from `base`
     (the shell's working directory) and else from the project root."""
     if not path_str:
         return None
-    p = Path(path_str)
+    p = Path(native_path(path_str))
     if not p.is_absolute():
         p = Path(base) / p if base and (Path(base) / p).exists() else ROOT / p
     try:
@@ -1671,6 +1708,23 @@ def _in_project(path_str: str, base: str | None = None) -> tuple[Path, str] | No
     return p, r
 
 
+def small_text(p: Path, limit: int) -> bool:
+    """True for a small text file: reading it raw costs less than a summary and a second call."""
+    try:
+        if p.stat().st_size > limit:
+            return False
+        data = p.read_bytes()
+    except OSError:
+        return False
+    if b"\0" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def guard_read(ti: dict, led: Ledger) -> dict | None:
     g = config()["guards"]
     hit = _in_project(ti.get("file_path", ""))
@@ -1678,7 +1732,8 @@ def guard_read(ti: dict, led: Ledger) -> dict | None:
         return None
     p, r = hit
     offset, limit, allow_large = ti.get("offset"), ti.get("limit"), ti.get("allow_large")
-    if g["artifacts"] and is_artifact(r) and not (limit and limit <= g["small_read_lines"]):
+    if (g["artifacts"] and is_artifact(r) and not (limit and limit <= g["small_read_lines"])
+            and not small_text(p, g["small_artifact_bytes"])):
         return _deny(f"{r} is a generated artifact or data file ({p.stat().st_size / 1024:.0f} KB). Reading it raw "
                      f"costs many tokens and says little. Run `tkit info {r}` for a summary (`tkit show {r} key.path` "
                      f"for one JSON value); for a peek, Read with limit <= {g['small_read_lines']}.")
@@ -1745,6 +1800,8 @@ def guard_grep(ti: dict, led: Ledger, cwd: str | None = None) -> dict | None:
     if not hit:
         return None
     p, r = hit
+    if p.is_file() and is_artifact(r) and small_text(p, g["small_artifact_bytes"]):
+        return None
     if (p.is_file() and is_artifact(r)) or any(is_artifact(x) for x in probes):
         return _deny(f"That search returns lines of artifacts or data files (each line can be a whole record or "
                      f"mesh; little meaning, many tokens). Use `tkit info FILE`, output_mode files_with_matches or "
@@ -1833,7 +1890,8 @@ def guard_bash(ti: dict, led: Ledger, cwd: str | None = None) -> dict | None:
             if not hit or not hit[0].is_file():
                 continue
             p, r = hit
-            if g["artifacts"] and is_artifact(r) and not (prog in ("head", "tail") and n_given):
+            if (g["artifacts"] and is_artifact(r) and not (prog in ("head", "tail") and n_given)
+                    and not small_text(p, g["small_artifact_bytes"])):
                 return _deny(f"{r} is a generated artifact or data file - dumping it costs many tokens. "
                              f"`tkit info {r}` summarises it; `head -n 20` shows a few lines.")
             if prog in ("cat", "bat", "nl", "tac", "less", "more", "type", "get-content", "gc") and last:
@@ -1943,14 +2001,17 @@ WS_SETTINGS = {
     "env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"},
 }
 WS_TKIT = """#!/bin/sh
-# tkit in a folder with several repositories: runs the tkit of the repository that holds the current directory.
+# tkit in a folder with several repositories: runs the tkit of the repository that holds the current directory,
+# if that repository was there when the workspace was installed (repos.txt).
+here=$(cd "$(dirname "$0")/.." && pwd)
 d=$(pwd -P)
 while [ -n "$d" ]; do
-  if [ -f "$d/.claude/tkit/tkit.py" ]; then exec sh "$d/.claude/tkit/bin/tkit" "$@"; fi
+  if [ -f "$d/.claude/tkit/tkit.py" ] && grep -qxF "$d" "$here/repos.txt" 2>/dev/null; then
+    exec sh "$d/.claude/tkit/bin/tkit" "$@"
+  fi
   [ "$d" = "/" ] && break
   d=$(dirname "$d")
 done
-here=$(cd "$(dirname "$0")/.." && pwd)
 for py in "${TKIT_PYTHON:-}" python3 python; do
   [ -n "$py" ] || continue
   command -v "$py" >/dev/null 2>&1 || continue
@@ -1985,19 +2046,28 @@ def ws_repos(base: Path) -> list[Path]:
     return found
 
 
-def repo_of(path: Path) -> Path | None:
-    """The nearest folder at or above `path` that has an installed tkit."""
+def trusted_repos(base: Path) -> list[Path]:
+    """The repositories recorded by `workspace install` (repos.txt): only their tkit.py is ever run by the hooks."""
+    try:
+        lines = (base / WS / "repos.txt").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [Path(x) for x in lines if x.strip() and (Path(x) / ".claude" / "tkit" / "tkit.py").is_file()]
+
+
+def repo_of(path: Path, trusted: list[Path]) -> Path | None:
+    """The trusted repository that holds `path`."""
     for d in (path, *path.parents):
-        if (d / ".claude" / "tkit" / "tkit.py").is_file():
+        if d in trusted:
             return d
     return None
 
 
-def _ws_target(data: dict) -> tuple[Path | None, str | None]:
+def _ws_target(data: dict, trusted: list[Path]) -> tuple[Path | None, str | None]:
     """(repository, working directory to pass on) of a tool call: the file it reads, its search path, the folder a
-    command `cd`s into, the session's working directory or a path in the command."""
+    command `cd`s into or a path in the command, and only then the session's working directory."""
     ti = data.get("tool_input") or {}
-    cwd = data.get("cwd") or os.getcwd()
+    cwd = native_path(data.get("cwd") or os.getcwd())
     cands: list[str] = []
     tool = data.get("tool_name")
     if tool == "Read":
@@ -2008,23 +2078,56 @@ def _ws_target(data: dict) -> tuple[Path | None, str | None]:
         cmd = ti.get("command") or ""
         m = re.match(r"\s*cd\s+(\"[^\"]+\"|'[^']+'|[^\s;&|]+)\s*(&&|;)", cmd)
         if m:
-            target = Path(m.group(1).strip("'\"")).expanduser()
+            target = Path(native_path(m.group(1).strip("'\""))).expanduser()
             cwd = str(target if target.is_absolute() else Path(cwd) / target)
-        cands.append(cwd)
         try:
             cands += [t for t in shlex.split(cmd, posix=True) if "/" in t and not t.startswith("-")]
         except ValueError:
             pass
+        cands.append(cwd)
     for c in cands:
         if not c:
             continue
-        p = Path(c).expanduser()
+        p = Path(native_path(c)).expanduser()
         if not p.is_absolute():
             p = Path(cwd) / p
-        root = repo_of(Path(os.path.normpath(p)))
+        try:
+            p = p.resolve()
+        except (OSError, RuntimeError):
+            continue
+        root = repo_of(p, trusted)
         if root:
             return root, cwd
     return None, cwd
+
+
+def _ws_grep_guard(data: dict, base: Path, trusted: list[Path]) -> dict | None:
+    """A content Grep over several repositories at once (e.g. the whole workspace): refused once."""
+    ti = data.get("tool_input") or {}
+    if ti.get("output_mode") != "content":
+        return None
+    hl = ti.get("head_limit")
+    if isinstance(hl, int) and 0 < hl <= 20:
+        return None
+    try:
+        scope = Path(native_path(ti.get("path") or data.get("cwd") or str(base))).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+    covered = [r for r in trusted if scope == r.parent or scope in r.parents]
+    if len(covered) < 2:
+        return None
+    sid = re.sub(r"[^\w.-]", "_", data.get("session_id") or "nosession")[:150]
+    led_path = base / ".claude" / "cache" / "tkit-workspace" / f"{sid}.json"
+    passes = read_json(led_path, []) or []
+    key = json.dumps(ti, sort_keys=True)
+    if key in passes:
+        passes.remove(key)
+        write_json(led_path, passes)
+        return None
+    write_json(led_path, (passes + [key])[-50:])
+    return _deny(f"That content search covers {len(covered)} repositories (their data folders and artifacts too). "
+                 "Narrow it to one repository and its code: path (e.g. REPO/src) or glob '*.py'. Repeat the call "
+                 "unchanged if you need all of it.")
 
 
 def _repo_module(root: Path):
@@ -2038,10 +2141,11 @@ def _repo_module(root: Path):
 
 def ws_hook(event: str, data: dict) -> dict | None:
     base = _ws_root()
+    trusted = trusted_repos(base)
     if event == "pre-tool":
-        root, cwd = _ws_target(data)
+        root, cwd = _ws_target(data, trusted)
         if not root:
-            return None
+            return _ws_grep_guard(data, base, trusted) if data.get("tool_name") == "Grep" else None
         return _repo_module(root).hook_pre_tool({**data, "cwd": cwd})
     if event != "session-start":
         return None
@@ -2050,7 +2154,7 @@ def ws_hook(event: str, data: dict) -> dict | None:
     if envf:
         with open(envf, "a", encoding="utf-8") as f:
             f.write(f'export PATH="{_posix_path_for_shell(base / WS / "bin")}:$PATH"\n')
-    repos = ws_repos(base)
+    repos = trusted
     if source in ("compact", "clear"):  # the main conversation forgot what it read: reset its ledgers
         safe = re.sub(r"[^\w.-]", "_", f"{sid}-main")[:150]
         for r in repos:
@@ -2074,6 +2178,10 @@ def _merge_ws_settings(path: Path, remove: bool) -> None:
         data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except ValueError as exc:
         raise SystemExit(f"{path} is not valid JSON ({exc}); fix it and run again")
+    # empty entries the user wrote themselves stay; the ones this function empties go
+    kept_empty = {k for k in ("hooks", "env", "permissions") if k in data and not data[k]}
+    kept_empty |= {f"permissions.{k}" for k in ("allow", "ask") if k in data.get("permissions", {})
+                   and not data["permissions"][k]}
     hooks = data.get("hooks", {})
     for event in list(hooks):
         groups = [{**g, "hooks": [h for h in g.get("hooks", []) if WS not in h.get("command", "")]} for g in hooks[event]]
@@ -2095,9 +2203,13 @@ def _merge_ws_settings(path: Path, remove: bool) -> None:
         for k, v in WS_SETTINGS["env"].items():
             if env.get(k) == v:
                 del env[k]
-    data["hooks"], data["env"] = hooks, env
-    data["permissions"] = {k: v for k, v in perms.items() if v}
-    data = {k: v for k, v in data.items() if v}
+    data["hooks"], data["env"], data["permissions"] = hooks, env, perms
+    for kind in ("allow", "ask"):
+        if not perms[kind] and f"permissions.{kind}" not in kept_empty:
+            del perms[kind]
+    for key in ("hooks", "env", "permissions"):
+        if not data[key] and key not in kept_empty:
+            del data[key]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
@@ -2148,7 +2260,8 @@ def cmd_workspace(args):
         if os.name == "posix":
             (ws / "bin" / name).chmod(0o755)
     _merge_ws_settings(settings, remove=False)
-    repos = ws_repos(base)
+    repos = ws_repos(base)  # the repositories there now are the trusted ones; run install again after adding one
+    (ws / "repos.txt").write_text("".join(f"{r.resolve()}\n" for r in repos), encoding="utf-8")
     print(f"tkit workspace installed in {base}: hooks in {settings}, launcher {ws / 'bin' / 'tkit'}; "
           f"repositories with tkit: {', '.join(r.name for r in repos) or 'none yet'}")
     return 0

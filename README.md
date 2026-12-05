@@ -158,7 +158,7 @@ something it really needs.
 |---|---|---|
 | large file | a whole-file `Read` of a text file over `large_file_lines` (300) | the file's outline with line ranges |
 | duplicate read | re-reading a file (or range) that is unchanged since this agent read it | "still in your context" |
-| artifacts | `Read`, `cat`, `Grep` content of STEP/STL/DXF/..., data files (`artifact_globs`) | "`tkit info FILE`" (a `Read` with `limit` <= 200, `head -n` or a Grep with `head_limit` <= 20 passes) |
+| artifacts | `Read`, `cat`, `Grep` content of STEP/STL/DXF/..., data files (`artifact_globs`) | "`tkit info FILE`" (a `Read` with `limit` <= 200, `head -n`, a Grep with `head_limit` <= 20 and any text file under 4 KB pass) |
 | data folders | a content `Grep` whose scope includes a folder of artifact globs (e.g. the whole repo with `data/`), refused once | "narrow it to the code: path `src`, glob `*.py` or `!data/**`" |
 | big `cat` | `cat`, `less`, ... of a large text file as the last stage of a command | the outline |
 | target command | running a configured target's command by hand | "`tkit run NAME`" |
@@ -286,6 +286,7 @@ artifacts = true              # raw reads of artifact_globs: refused
 direct_target_commands = true # running a target's command by hand: refused once
 small_read_lines = 200        # a Read with limit <= this passes the artifact guard
 small_grep_lines = 20         # a content Grep with head_limit <= this passes the artifact guards
+small_artifact_bytes = 4096   # a text artifact up to this size (no NUL bytes, UTF-8) is read like any file
 
 [map]
 inject = true                 # inject the map at session start
@@ -394,7 +395,10 @@ with the kit) gives that folder its own `.claude/settings.json` hooks and a `tki
   `cd`s into, the working directory) and applies that repository's guards and configuration;
 - `tkit` runs the copy of the repository that holds the current directory;
 - the `SessionStart` hook lists the repositories that use tkit and tells Claude to `cd` into one and run
-  `tkit map` there, instead of injecting a dozen maps.
+  `tkit map` there, instead of injecting a dozen maps;
+- a content Grep over several repositories at once is refused once ("narrow it to one repository").
+
+Only the repositories present at install are used (`.claude/tkit-workspace/repos.txt`); see Risks and safeguards.
 
 In Claude Code on the web the folder is rebuilt for every session, so the command belongs into the environment's
 setup script, e.g.:
@@ -420,12 +424,18 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
   start and before every Read, Grep and Bash call, in every session of every person who opens the repository. Anyone
   who can change that file in a branch you open can run code on your machine. Review changes to `.claude/` like
   code, in particular in pull requests from others and in public repositories.
+- **The workspace runs the repositories' code.** In workspace mode the hooks run the `tkit.py` of the repository a
+  call concerns, but only of the repositories that were there at `workspace install` (`repos.txt`): a repository
+  cloned later or a folder elsewhere is never run, and the `tkit` launcher ignores it too. Run the install again
+  after adding a repository you trust.
 - **`tkit run` runs what `tkit.toml` says.** The approval prompt shows `tkit run tests`, not the command behind it.
   Therefore `tkit run`/`publish` are not pre-approved, and edits to `.claude/tkit.toml` and `.claude/tkit/` ask
   first (`permissions.ask`). With `bypassPermissions` none of this asks.
-- **Look-ups are pre-approved**, so they only read project files and never print secrets files (see Commands).
+- **Look-ups are pre-approved**, so they only read project files and never print secrets files (see Commands):
+  `find` and the map skip files of `secret_globs`, and `log`/`wait` take only target and job names, never paths.
 - **Pickles.** The `ml` profile reads pickle files opcode by opcode and never loads them; `data-probe` is told not
-  to load pickles the project did not create.
+  to load pickles the project did not create. Its warning on references such as `os.system` or `eval` is a hint, not
+  a check: a crafted pickle can hide them, so the summary says so when it finds none.
 - **Refusals cost a turn.** A guard refuses once with an outline or a hint; a repeated call goes through. A refusal
   says "still in your context" only for files this agent read unchanged; Claude Code can drop old tool results
   without telling hooks, so the escape (repeat the call) stays necessary.
@@ -434,7 +444,8 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
   ask for a general-purpose subagent on the main model, or change `model:` in `.claude/agents/*.md`.
 - **Stale results.** A target is skipped when its inputs are unchanged. Its inputs are the import closure and the
   `inputs` globs; a file a target reads that is in neither (data, a template) must be added to `inputs`, or the
-  target answers "up to date" after a change. `tkit run NAME --force` always runs.
+  target answers "up to date" after a change. Globs skip ignored folders (`out`, `build`, `__pycache__`, ...) unless
+  they name the folder (`out/stl/*.stl` counts). `tkit run NAME --force` always runs.
 
 ## Limits
 
