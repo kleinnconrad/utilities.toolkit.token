@@ -1,0 +1,2 @@
+- CAD: never open exported geometry (STEP, STL, DXF, 3MF, ...): `tkit info FILE` gives solids, parts, extent, volume and bores. Part data comes from the build's metrics JSON.
+- A geometry change: `tkit impact FILE` -> edit -> task-runner: `tkit run affected` -> read the metrics changes -> only if the question is visual, `cad-visual-check` with a preview-size render -> `tkit publish NAME` (copies only files whose geometry changed; export timestamps are ignored).

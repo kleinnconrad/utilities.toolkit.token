@@ -1,0 +1,83 @@
+# tkit configuration for kleinnconrad/prototyping.rc.leanbuild (1:7 RC speedrun car in CadQuery).
+# Copy to .claude/tkit.toml of that repo after installing:  token-toolkit install . --profile cad
+profiles = ["cad"]
+
+[project]
+source_dirs = ["scripts"]
+doc_globs = ["*.md", "docs/**/*.md", "cad/README.md"]
+
+[guards]
+large_file_lines = 300
+
+# ---------------------------------------------------------------- the four builds (CLAUDE.md, "Code")
+[targets.front]
+cmd = "uv run python scripts/build.py out"
+success = "ALL CHECKS PASSED"
+summary = ["overlapping pairs [^0]", "^(knuckle|splitter|servo|shock|free steering angle|steering linkage):"]
+metrics = ["out/parts.json"]
+timeout = 900
+
+[targets.front.publish]
+"out/step/*.step" = "cad/front_bulkhead/step/"
+"out/stl_parts/*.stl" = "cad/front_bulkhead/stl/"
+"out/dxf/*.dxf" = "cad/front_bulkhead/dxf/"
+"out/parts.json" = "cad/front_bulkhead/parts.json"
+
+[targets.centre]
+cmd = "uv run python scripts/build_centre.py out_centre"
+success = "ALL CHECKS PASSED"
+summary = ["overlapping pairs [^0]", "pinion"]
+metrics = ["out_centre/parts.json"]
+timeout = 600
+
+[targets.centre.publish]
+"out_centre/step/*.step" = "cad/centre_section/step/"
+"out_centre/stl_parts/*.stl" = "cad/centre_section/stl/"
+"out_centre/parts.json" = "cad/centre_section/parts.json"
+
+[targets.rear]
+cmd = "uv run python scripts/build_rear.py out_rear"
+success = "ALL CHECKS PASSED"
+summary = ["overlapping pairs [^0]"]
+metrics = ["out_rear/parts.json"]
+timeout = 600
+
+[targets.rear.publish]
+"out_rear/step/*.step" = "cad/rear_section/step/"
+"out_rear/stl_parts/*.stl" = "cad/rear_section/stl/"
+"out_rear/dxf/*.dxf" = "cad/rear_section/dxf/"
+"out_rear/parts.json" = "cad/rear_section/parts.json"
+
+[targets.car]
+cmd = "uv run python scripts/build_car.py out_car"
+success = "ALL CHECKS PASSED"
+summary = ["overlapping pairs [^0]", "driveshaft", "full lock"]
+metrics = ["out_car/parts.json"]
+timeout = 600
+
+[targets.car.publish]
+"out_car/step/*.step" = "cad/car/step/"
+"out_car/stl_parts/*.stl" = "cad/car/stl/"
+"out_car/dxf/*.dxf" = "cad/car/dxf/"
+"out_car/parts.json" = "cad/car/parts.json"
+
+# ---------------------------------------------------------------- renders
+# The 16 committed pictures (~16 min): only when named, in the background: tkit run renders --detach; tkit wait
+[targets.renders]
+cmd = "bash scripts/render_all.sh"
+script = "scripts/render.py"
+inputs = ["scripts/render_all.sh", "out/stl/*.stl", "out_centre/stl/*.stl", "out_rear/stl/*.stl",
+          "out_car/stl/*.stl", "out_car/stl_steer/*.stl"]
+requires = ["front", "centre", "rear", "car"]
+summary = ["^FAILED"]
+manual = true
+timeout = 2400
+
+# A quick look for checks (cad-visual-check): 800 px, 16 samples, ~570 tokens to view instead of ~1,500.
+[targets.car-preview]
+cmd = "uv run python scripts/render.py out_car/stl out_car/preview.png car 800x535 16"
+script = "scripts/render.py"
+inputs = ["out_car/stl/*.stl"]
+requires = ["car"]
+manual = true
+timeout = 600
