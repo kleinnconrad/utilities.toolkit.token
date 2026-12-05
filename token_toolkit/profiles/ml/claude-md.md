@@ -1,0 +1,2 @@
+- ML: model files (pickle, joblib, torch, NumPy, safetensors) are never read raw, and a pickle is never loaded just to look at it (loading runs code): `tkit info FILE` lists the classes it references and flags dangerous ones.
+- Results of a run: the target's metrics diff (`tkit run`) and `data-probe` for questions about reports and predictions; don't print data frames or whole reports in the main conversation.

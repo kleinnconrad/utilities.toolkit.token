@@ -1,0 +1,2 @@
+- Data: files under `data/` (and Parquet, SQLite, XLSX, ...) are never read whole: `tkit info FILE` gives records, fields, fill rates, ranges and frequent values; `tkit show FILE key.path` one JSON value; Read with limit <= 200 a few raw records. The map lists the data folders.
+- Content searches (Grep, output_mode content) go to the code: path `src`, `tests`, ... or glob `*.py`; one that covers a data folder is refused once. Questions about the data itself -> `data-probe` (Sonnet, aggregates only).

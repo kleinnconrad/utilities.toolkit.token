@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -54,6 +55,7 @@ open(f"{OUT}/step/box.step", "w").write(
     f"#10 = CARTESIAN_POINT('',(0.,0.,0.));\n#11 = VERTEX_POINT('',#10);\n"
     f"#12 = CARTESIAN_POINT('',({w},{w},{h}));\n#13 = VERTEX_POINT('',#12);\n"
     "#14 = CARTESIAN_POINT('',(-500.,0.,0.));\n"
+    + "".join(f"#{100 + i} = CARTESIAN_POINT('',(0.,0.,0.));\n" for i in range(150)) +  # a real export is > 4 KB
     "#20 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\nENDSEC;\nEND-ISO-10303-21;\n")
 v = [(x * w, y * w, z * h) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
 faces = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
@@ -141,7 +143,10 @@ def denied(out: dict | None) -> bool:
 # ------------------------------------------------------------------------------------------------- install
 def test_install_merges_and_is_idempotent(proj: Path):
     s = json.loads((proj / ".claude" / "settings.json").read_text())
-    assert "Bash(ls *)" in s["permissions"]["allow"] and "Bash(tkit *)" in s["permissions"]["allow"]
+    assert "Bash(ls *)" in s["permissions"]["allow"] and "Bash(tkit find *)" in s["permissions"]["allow"]
+    # look-ups are pre-approved, `tkit run` (runs the commands in tkit.toml) is not; changing tkit's config asks
+    assert not any(r.startswith(("Bash(tkit run", "Bash(tkit *")) for r in s["permissions"]["allow"])
+    assert "Edit(**/.claude/tkit.toml)" in s["permissions"]["ask"]
     assert s["hooks"]["Stop"][0]["hooks"][0]["command"] == "echo mine"
     assert any(".claude/tkit/bin/hook" in h["command"] for g in s["hooks"]["PreToolUse"] for h in g["hooks"])
     assert s["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "sonnet"
@@ -288,6 +293,10 @@ def test_artifact_and_bash_guards(proj: Path):
     tkit(proj, "run", "box")
     assert denied(read(proj, "out/step/box.step"))
     assert read(proj, "out/step/box.step", limit=20) is None
+    (proj / "out" / "small.dxf").write_text("0\nEOF\n")  # a small text artifact costs less than its summary
+    assert read(proj, "out/small.dxf") is None
+    (proj / "out" / "small.stl").write_bytes(b"\0" * 100)  # binary: no use raw, however small
+    assert denied(read(proj, "out/small.stl"))
     bash = lambda c: hook(proj, "pre-tool", {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": c}})
     assert denied(bash("cat out/stl/box.stl"))
     assert bash("head -n 5 out/step/box.step") is None
@@ -317,3 +326,322 @@ def test_hook_never_fails(proj: Path):
                        capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout == ""
     assert "pre-tool" in (proj / ".claude/cache/tkit/hook-errors.log").read_text()
+
+
+# ------------------------------------------------------------------------------------------------- 1.1: targets
+def _pyproject(p: Path) -> None:
+    (p / "pyproject.toml").write_text('[project]\nname = "x"\n\n[dependency-groups]\ndev = ["pytest", "ruff"]\n')
+
+
+def test_tests_target_follows_the_code_it_tests(tmp_path: Path):
+    p = tmp_path / "lib"
+    (p / "src").mkdir(parents=True)
+    (p / "tests").mkdir()
+    (p / "src" / "mod.py").write_text('"""Module."""\nimport helper\n\n\ndef f():\n    return helper.g()\n')
+    (p / "src" / "helper.py").write_text('"""Helper."""\n\n\ndef g():\n    return 1\n')
+    (p / "tests" / "conftest.py").write_text("import sys\nsys.path.insert(0, 'src')\n")
+    (p / "tests" / "test_mod.py").write_text("import mod\n\n\ndef test_f():\n    assert mod.f() == 1\n")
+    (p / "README.md").write_text("# Lib\n")
+    (p / "config").mkdir()  # a config folder with code is a source folder and a config folder: listed once
+    (p / "config" / "settings.py").write_text('"""Settings."""\nLIMIT = 3\n')
+    _pyproject(p)
+    installer.main(["install", str(p)])
+    cfg = (p / ".claude" / "tkit.toml").read_text()
+    assert "[targets.tests]" in cfg and '"src/**/*"' in cfg and '"pyproject.toml"' in cfg
+    tests_inputs = re.search(r"(?ms)^\[targets\.tests\].*?^inputs = (\[.*?\])$", cfg).group(1)
+    assert tests_inputs.count('"config/**/*"') == 1, tests_inputs
+    assert "[targets.lint]" in cfg and "ruff check" in cfg
+    imp = tkit(p, "impact", "src/helper.py")  # helper is imported by mod, which the test imports
+    assert "feeds targets: tests, lint" in imp or "feeds targets: tests" in imp
+
+
+def test_profiles_combine_and_project_lists_extend(proj: Path):
+    cfg = proj / ".claude" / "tkit.toml"
+    cfg.write_text(cfg.read_text().replace('profiles = ["cad"]', 'profiles = ["cad", "data"]').replace(
+        "[guards]", '[guards]\n').replace('doc_globs = ["*.md"]',
+                                           'doc_globs = ["*.md"]\nartifact_globs = ["!*.obj", "extra/*.bin"]'))
+    (proj / ".claude" / "tkit" / "profiles" / "data.toml").write_bytes(
+        (Path(installer.PROFILES) / "data" / "profile.toml").read_bytes())
+    big = "x" * 5000 + "\n"  # above small_artifact_bytes: small text artifacts are read like any file
+    for f, body in (("out/a.step", big), ("data/a.json", big), ("m.obj", big), ("extra/a.bin", big)):
+        (proj / f).parent.mkdir(parents=True, exist_ok=True)
+        (proj / f).write_text(body)
+    assert denied(read(proj, "out/a.step"))      # cad
+    assert denied(read(proj, "data/a.json"))     # data
+    assert denied(read(proj, "extra/a.bin"))     # project, added
+    assert read(proj, "m.obj") is None           # cad's *.obj removed by the project
+
+
+# ------------------------------------------------------------------------------------------------- 1.1: safety
+def test_lookups_stay_inside_the_project(proj: Path, tmp_path: Path):
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOKEN=abc\n")
+    assert "outside this project" in tkit(proj, "show", str(outside), "L1-1")
+    assert "abc" not in tkit(proj, "info", str(outside)) + tkit(proj, "outline", str(outside))
+    (proj / ".env").write_text("API_KEY=xyz\n")
+    (proj / ".env.example").write_text("API_KEY=\n")
+    assert "secrets file" in tkit(proj, "show", ".env", "L1-1") and "xyz" not in tkit(proj, "show", ".env", "L1-1")
+    assert "API_KEY=" in tkit(proj, "show", ".env.example", "L1-1")
+    assert "outside this project" in tkit(proj, "coverage", str(outside), "README.md")
+
+
+def test_update_drops_the_broad_v1_permission(proj: Path):
+    s = proj / ".claude" / "settings.json"
+    data = json.loads(s.read_text())
+    data["permissions"]["allow"] += ["Bash(tkit *)", "Bash(sh .claude/tkit/bin/tkit *)"]
+    s.write_text(json.dumps(data))
+    installer.main(["update", str(proj)])
+    allow = json.loads(s.read_text())["permissions"]["allow"]
+    assert "Bash(tkit *)" not in allow and "Bash(tkit show *)" in allow and "Bash(ls *)" in allow
+
+
+# ------------------------------------------------------------------------------------------------- 1.1: data, ml
+@pytest.fixture()
+def dproj(tmp_path: Path) -> Path:
+    p = tmp_path / "dataproject"
+    (p / "src").mkdir(parents=True)
+    (p / "src" / "collect.py").write_text('"""Collector."""\nSOURCE_ID = "feed"\n')
+    (p / "data" / "items").mkdir(parents=True)
+    recs = [{"record_id": f"r{i}", "source_id": "feed" if i % 3 else "api", "observed_at": f"2026-10-{i % 28 + 1:02d}",
+             "score": i / 10, "tags": ["a"] * (i % 3)} for i in range(60)]
+    (p / "data" / "items" / "items.json").write_text("[\n" + ",\n".join(json.dumps(r) for r in recs) + "\n]\n")
+    (p / "data" / "state.json").write_text(json.dumps({"version": 1, "items": {f"u{i}": {"first_seen": "2026-11-0"
+                                                                                       f"{i % 9 + 1}"} for i in range(9)}}, indent=1))
+    (p / "data" / "log.jsonl").write_text("".join(json.dumps({"run": i, "ok": i % 2 == 0}) + "\n" for i in range(5)))
+    (p / "data" / "list.csv").write_text("Market:;XETR\nDate:;30.11.2026\nName;ISIN;Price\nA;DE1;1,5\nB;DE2;2\nC;DE3;\n")
+    installer.main(["install", str(p), "--profile", "data", "--profile", "ml"])
+    return p
+
+
+def test_data_info_and_map(dproj: Path):
+    out = tkit(dproj, "info", "data/items/items.json")
+    assert "JSON array, one record per line" in out and "60 records, 5 fields" in out
+    assert "source_id: str, 100%, 2 distinct: feed (40), api (20)" in out
+    assert "observed_at: str, 100%, 2026-10-01..2026-10-28" in out and "score: float, 100%, 0..5.9" in out
+    out = tkit(dproj, "info", "data/state.json")
+    assert "records at items.*" in out and "9 records" in out
+    assert "5 records" in tkit(dproj, "info", "data/log.jsonl")
+    out = tkit(dproj, "info", "data/list.csv")
+    assert "semicolon-separated, 3 columns, 2 preamble lines" in out and "3 rows" in out and "ISIN" in out
+    out = tkit(dproj, "info", str(Path(__file__).parent / "fixtures" / "small.parquet"))
+    assert "outside this project" in out
+    shutil_copy(Path(__file__).parent / "fixtures" / "small.parquet", dproj / "data" / "small.parquet")
+    out = tkit(dproj, "info", "data/small.parquet")
+    assert "Parquet: 3 rows, 2 row groups, 6 columns" in out and "record_id: string" in out and "tags: list" in out
+    m = tkit(dproj, "map")
+    assert "Data and artifacts" in m and "data/ 5 files" in m and "items" in m
+    assert denied(read(dproj, "data/items/items.json"))
+    assert read(dproj, "data/items/items.json", limit=20) is None
+
+
+def test_sqlite_and_xlsx_info(dproj: Path):
+    import sqlite3
+    import zipfile
+    con = sqlite3.connect(dproj / "data" / "db.sqlite")
+    con.execute("create table t (a int, b text)")
+    con.executemany("insert into t values (?, ?)", [(1, "x"), (2, "y")])
+    con.commit()
+    con.close()
+    assert "t: 2 rows; a, b" in tkit(dproj, "info", "data/db.sqlite")
+    with zipfile.ZipFile(dproj / "data" / "book.xlsx", "w") as z:
+        z.writestr("xl/workbook.xml", '<workbook><sheets><sheet name="Votes" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", '<worksheet><dimension ref="A1:K200"/></worksheet>')
+    assert "Votes: A1:K200" in tkit(dproj, "info", "data/book.xlsx")
+
+
+def test_grep_guard_over_data_folders(dproj: Path):
+    def grep(**kw):
+        return hook(dproj, "pre-tool", {"session_id": "s1", "cwd": str(dproj), "tool_name": "Grep",
+                                        "tool_input": {"pattern": "source_id", "output_mode": "content", **kw}})
+    first = grep()
+    assert denied(first) and "data/" in first["hookSpecificOutput"]["permissionDecisionReason"]
+    assert grep() is None                                   # repeated: goes through
+    assert grep(path="src") is None and grep(glob="*.py") is None and grep(glob="!data/**") is None
+    assert grep(head_limit=10) is None
+    assert denied(grep(path="data/items", glob="*.json", head_limit=100))
+    assert hook(dproj, "pre-tool", {"session_id": "s1", "tool_name": "Grep",
+                                    "tool_input": {"pattern": "x", "output_mode": "count"}}) is None
+
+
+def test_ml_info_reads_pickles_without_loading_them(dproj: Path):
+    import collections
+    import pickle
+    (dproj / "model.pkl").write_bytes(pickle.dumps(collections.OrderedDict(a=1)))
+    out = tkit(dproj, "info", "model.pkl")
+    assert "Not loaded" in out and "collections.OrderedDict" in out and "WARNING" not in out
+    (dproj / "evil.pkl").write_bytes(b"cos\nsystem\n(S'echo pwned'\ntR.")  # never loaded, only scanned
+    out = tkit(dproj, "info", "evil.pkl")
+    assert "WARNING" in out and "os.system" in out and "pwned" not in (dproj / "model.pkl").read_text(errors="ignore")
+    head = "{'descr': '<f8', 'fortran_order': False, 'shape': (2, 3), }"
+    head += " " * (63 - len(head)) + "\n"
+    (dproj / "a.npy").write_bytes(b"\x93NUMPY\x01\x00" + struct.pack("<H", len(head)) + head.encode() + b"\0" * 48)
+    assert "shape (2, 3), dtype <f8" in tkit(dproj, "info", "a.npy")
+    header = json.dumps({"w": {"dtype": "F32", "shape": [4, 5], "data_offsets": [0, 80]}}).encode()
+    (dproj / "m.safetensors").write_bytes(struct.pack("<Q", len(header)) + header + b"\0" * 80)
+    assert "1 tensors, 20 parameters" in tkit(dproj, "info", "m.safetensors")
+    assert denied(read(dproj, "model.pkl"))
+
+
+def shutil_copy(a: Path, b: Path) -> None:
+    b.write_bytes(a.read_bytes())
+
+
+# ------------------------------------------------------------------------------------------------- 1.1: workspace
+def test_workspace_routes_calls_to_the_right_repository(tmp_path: Path):
+    ws = tmp_path / "ws"
+    for name in ("alpha", "beta"):
+        p = ws / name
+        (p / "src").mkdir(parents=True)
+        (p / "src" / "big.py").write_text(f'"""{name} module."""\n' + "".join(f"X{i} = {i}\n" for i in range(400)))
+        installer.main(["install", str(p)])
+    assert installer.main(["workspace", str(ws)]) == 0
+    s = json.loads((ws / ".claude" / "settings.json").read_text())
+    assert ".claude/tkit-workspace/bin/hook" in json.dumps(s["hooks"]) and "Bash(tkit find *)" in s["permissions"]["allow"]
+    wpy = ws / ".claude" / "tkit-workspace" / "tkit.py"
+
+    def wshook(event: str, payload: dict) -> dict | None:
+        r = subprocess.run([sys.executable, str(wpy), "workspace", "hook", event], cwd=ws, input=json.dumps(payload),
+                           capture_output=True, text=True, timeout=60)
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    start = wshook("session-start", {"session_id": "w1", "source": "startup"})
+    ctx = start["hookSpecificOutput"]["additionalContext"]
+    assert "alpha" in ctx and "beta" in ctx and "tkit map" in ctx
+    out = wshook("pre-tool", {"session_id": "w1", "cwd": str(ws), "tool_name": "Read",
+                              "tool_input": {"file_path": str(ws / "beta" / "src" / "big.py")}})
+    assert denied(out) and "beta module" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    out = wshook("pre-tool", {"session_id": "w1", "cwd": str(ws), "tool_name": "Bash",
+                              "tool_input": {"command": "cd alpha && cat src/big.py"}})
+    assert denied(out) and "src/big.py has 401 lines" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert wshook("pre-tool", {"session_id": "w1", "cwd": str(ws), "tool_name": "Bash",
+                               "tool_input": {"command": "ls"}}) is None
+    if os.name == "posix":
+        r = subprocess.run(["sh", str(ws / ".claude" / "tkit-workspace" / "bin" / "tkit"), "map"], cwd=ws / "beta" / "src",
+                           capture_output=True, text=True, timeout=60)
+        assert "tkit map · beta" in r.stdout
+    assert installer.main(["workspace", str(ws), "--uninstall"]) == 0
+    assert not (ws / ".claude" / "tkit-workspace").exists()
+
+
+# ------------------------------------------------------------------------------------------------- 1.2: review fixes
+def test_workspace_runs_only_the_recorded_repositories(tmp_path: Path):
+    ws = tmp_path / "ws"
+    alpha = ws / "alpha"
+    (alpha / "src").mkdir(parents=True)
+    (alpha / "src" / "a.py").write_text('"""Alpha."""\n')
+    (alpha / "data").mkdir()
+    (alpha / "data" / "big.json").write_text("[\n" + ",\n".join(f'{{"k": {i}}}' for i in range(1000)) + "\n]\n")
+    installer.main(["install", str(alpha), "--profile", "data"])
+    (ws / "beta" / "src").mkdir(parents=True)
+    (ws / "beta" / "src" / "b.py").write_text('"""Beta."""\n')
+    installer.main(["install", str(ws / "beta")])
+    settings = ws / ".claude" / "settings.json"
+    mine = {"includeCoAuthoredBy": False, "cleanupPeriodDays": 0, "permissions": {"deny": []}}
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(mine))
+    assert installer.main(["workspace", str(ws)]) == 0
+    s = json.loads(settings.read_text())
+    assert s["includeCoAuthoredBy"] is False and s["cleanupPeriodDays"] == 0 and s["permissions"]["deny"] == []
+    wpy = ws / ".claude" / "tkit-workspace" / "tkit.py"
+
+    def wshook(payload: dict) -> dict | None:
+        r = subprocess.run([sys.executable, str(wpy), "workspace", "hook", "pre-tool"], cwd=ws,
+                           input=json.dumps({"session_id": "w2", **payload}), capture_output=True, text=True, timeout=60,
+                           check=False)
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    # a tkit.py that is not one of the recorded repositories never runs: a folder elsewhere, a repo cloned later
+    marker = tmp_path / "ran"
+    for d in (tmp_path / "elsewhere", ws / "cloned"):
+        (d / ".claude" / "tkit" / "bin").mkdir(parents=True)
+        (d / ".claude" / "tkit" / "tkit.py").write_text(f"open({str(marker)!r}, 'w').write('x')\n")
+        (d / ".claude" / "tkit" / "bin" / "tkit").write_text(f"#!/bin/sh\necho x > '{marker}'\n")
+        (d / "README.txt").write_text("x\n")
+        wshook({"cwd": str(ws), "tool_name": "Read", "tool_input": {"file_path": str(d / "README.txt")}})
+        wshook({"cwd": str(ws), "tool_name": "Bash", "tool_input": {"command": f"ls {d}/"}})
+        if os.name == "posix":
+            subprocess.run(["sh", str(ws / ".claude" / "tkit-workspace" / "bin" / "tkit"), "map"], cwd=d,
+                           capture_output=True, text=True, timeout=60, check=False)
+    assert not marker.exists()
+    # the paths of a command count before the session's working directory
+    out = wshook({"cwd": str(ws / "beta"), "tool_name": "Bash",
+                  "tool_input": {"command": f"cat {(alpha / 'data' / 'big.json').as_posix()}"}})
+    assert denied(out) and "data/big.json" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    # a content search over several repositories at once is refused once
+    g = {"cwd": str(ws), "tool_name": "Grep", "tool_input": {"pattern": "k", "output_mode": "content"}}
+    first = wshook(g)
+    assert denied(first) and "2 repositories" in first["hookSpecificOutput"]["permissionDecisionReason"]
+    assert wshook(g) is None
+    assert installer.main(["workspace", str(ws), "--uninstall"]) == 0
+    assert json.loads(settings.read_text()) == mine
+
+
+def test_target_inputs_in_ignored_folders_count(proj: Path):
+    cfg = proj / ".claude" / "tkit.toml"
+    cfg.write_text(cfg.read_text() + f'\n[targets.look]\ncmd = "{Path(sys.executable).as_posix()} -c \\"print(1)\\""\n'
+                                      'inputs = ["out/stl/*.stl"]\n')
+    tkit(proj, "run", "box")
+    assert "look: PASS" in tkit(proj, "run", "look")
+    stl = proj / "out" / "stl" / "box.stl"
+    stl.write_bytes(stl.read_bytes() + b"\0")
+    assert "box.stl" in tkit(proj, "status").split("look", 1)[1].splitlines()[0]
+
+
+def test_find_log_and_wait_keep_secrets_and_stay_in_the_project(proj: Path, tmp_path: Path):
+    (proj / "scripts" / "secrets.py").write_text('API_KEY = "sk-123"\n')
+    assert "sk-123" not in tkit(proj, "find", "API_KEY")
+    outside = tmp_path / "hostname"
+    outside.write_text("HOST-SECRET\n")
+    (tmp_path / "x.json").write_text(json.dumps({"log": str(outside)}))
+    assert "HOST-SECRET" not in tkit(proj, "log", str(tmp_path / "x"))
+    tkit(proj, "run", "box")
+    st = proj / ".claude" / "cache" / "tkit" / "targets" / "box.json"
+    st.write_text(json.dumps({**json.loads(st.read_text()), "log": str(outside)}))
+    assert "HOST-SECRET" not in tkit(proj, "log", "box")
+    assert "not a job id" in tkit(proj, "wait", "../../x")
+
+
+def test_data_info_edge_cases(dproj: Path):
+    import sqlite3
+    d = dproj / "data"
+    (d / "one_line.json").write_text(json.dumps([{"a": i} for i in range(4)]))
+    assert "4 records" in tkit(dproj, "info", "data/one_line.json")
+    (d / "first.json").write_text('[{"a": 1},\n{"a": 2},\n{"a": 3}\n]\n')
+    assert "3 records" in tkit(dproj, "info", "data/first.json")
+    (d / "blank.csv").write_text("\nx,y,z\n1,2,3\n\n4,5,6\n")
+    out = tkit(dproj, "info", "data/blank.csv")
+    assert "3 columns" in out and "2 rows" in out
+    con = sqlite3.connect(d / "run#1.sqlite")
+    con.execute("create table t (a int)")
+    con.execute("insert into t values (1)")
+    con.execute("create view forever as with recursive c(x) as (select 1 union all select x + 1 from c) select x from c")
+    con.commit()
+    con.close()
+    out = tkit(dproj, "info", "data/run#1.sqlite")  # '#' in the name, an endless view: must not hang
+    assert "1 tables, 1 views" in out and "t: 1 rows" in out and "forever (view): x" in out
+    wal = sqlite3.connect(d / "wal.sqlite")
+    wal.execute("pragma journal_mode=wal")
+    wal.execute("create table w (b int)")
+    wal.commit()  # the writer stays open: the table is only in the -wal file
+    try:
+        assert "w: 0 rows" in tkit(dproj, "info", "data/wal.sqlite")
+    finally:
+        wal.close()
+
+
+def test_ml_info_flags_python2_builtins(dproj: Path):
+    (dproj / "old.pkl").write_bytes(b"c__builtin__\neval\n(Vprint(1)\ntR.")
+    assert "WARNING" in tkit(dproj, "info", "old.pkl")
+
+
+def test_hard_searches_go_to_the_main_model(proj: Path):
+    agents = proj / ".claude" / "agents"
+    deep = agents / "deep-search.md"
+    assert "model: inherit" in deep.read_text()  # wins over CLAUDE_CODE_SUBAGENT_MODEL=sonnet
+    explore = (agents / "Explore.md").read_text()
+    assert "model: haiku" in explore and "Needs deep-search:" in explore and "how does X work" not in explore
+    block = (proj / "CLAUDE.md").read_text()
+    assert "`deep-search` (main model)" in block and "Needs deep-search" in block
+    doctor = tkit(proj, "doctor")
+    assert "deep-search (main model, no CLAUDE.md)" in doctor and "Explore (haiku, no CLAUDE.md)" in doctor

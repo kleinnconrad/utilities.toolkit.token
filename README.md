@@ -1,18 +1,20 @@
 # utilities.toolkit.token
 
 A token-saving toolkit for [Claude Code](https://code.claude.com/docs/en/overview) in Python projects. It is one
-generic **core** plus **profiles** for kinds of projects. The first profile is **`cad`**, for code-CAD projects such as
-[prototyping.rc.leanbuild](https://github.com/kleinnconrad/prototyping.rc.leanbuild).
+generic **core** plus **profiles** for kinds of projects: **`cad`** for code-CAD projects such as
+[prototyping.rc.leanbuild](https://github.com/kleinnconrad/prototyping.rc.leanbuild), **`data`** for data pipelines
+and analytics (record JSON, CSV, Parquet, ...), **`ml`** for predictive analytics (model files, metrics).
 
 You install it once per project and commit the result. From then on Claude Code:
 
 1. **starts every session with a project map** of about 1k tokens instead of exploring the tree;
 2. **looks things up instead of reading whole files**: `tkit find KP_X` instead of opening a 15k-token parameter file;
-3. **is stopped (once) when it re-reads an unchanged file, opens a big file whole or dumps a STEP/STL file**;
+3. **is stopped (once) when it re-reads an unchanged file, opens a big file whole, dumps a STEP/STL or data file or
+   searches through a data folder**;
 4. **runs builds and tests through a wrapper** that skips them when nothing they depend on changed, and returns a
    summary plus what changed in the results, with the full log on disk;
 5. **hands searching, running and doc chores to subagents on Haiku and Sonnet**, so the main model (Opus) spends its
-   tokens on design decisions.
+   tokens on design decisions; hard searches, the ones that need judgment, go to a subagent on the main model.
 
 Everything is plain Python (standard library, 3.11+) and Markdown, copied into the project. Nothing has to be
 installed on the machine that runs Claude Code, so it works the same locally, in a Codespace and in Claude Code on
@@ -27,7 +29,9 @@ the web.
 - [Configuration: .claude/tkit.toml](#configuration-claudetkittoml)
 - [Commands](#commands)
 - [Profiles](#profiles)
+- [Several repositories in one session](#several-repositories-in-one-session)
 - [Claude Code on the web, Codespaces, Windows](#claude-code-on-the-web-codespaces-windows)
+- [Risks and safeguards](#risks-and-safeguards)
 - [Limits](#limits)
 - [Developing this repo](#developing-this-repo)
 
@@ -42,6 +46,8 @@ Measured on prototyping.rc.leanbuild (20 Python files, 4,200 lines; tokens estim
 | a part of a big file | the whole file | outline ~760 tokens, then only the lines needed |
 | reading an unchanged file again | full price again | refused once: "still in your context" |
 | a STEP export | thousands of lines | `tkit info`: solids, products, extent in ~225 tokens |
+| "what is in this 72 MB data file?" (dataset.politics.germany, `data` profile) | `head`, Python one-liners, guesses | `tkit info`: 172,677 records, 16 fields with fill rate, ranges and frequent values in ~400 tokens (3 s) |
+| a content search for a name in a repo with a `data/` folder | every matching record line (one line = one record) | refused once: "narrow it to the code"; data questions go to `data-probe` |
 | a rebuild when nothing changed | 3.5 min and its output | 0.1 s: "up to date" |
 | "what did my change do?" | re-read `parts.json`, compare by eye | `gaps_mm.battery - front tyre: 32.0 -> 35.0 (+3)` |
 | exports into the repo | every file rewritten (new timestamps): noisy diffs, larger history | 5 of 10 files copied, the 5 whose geometry changed |
@@ -49,8 +55,8 @@ Measured on prototyping.rc.leanbuild (20 Python files, 4,200 lines; tokens estim
 | searching, running builds | done by the main model in the main context | Haiku subagents; only their summary comes back |
 | a 31 kB CLAUDE.md | ~8.9k tokens in every session and every subagent | cheap subagents skip it (`omitClaudeMd`); `/slim-claude-md` splits it into a core plus rules that load only with their files |
 
-The toolkit's own cost is about 2k tokens per session: the CLAUDE.md block (~520), the map (~1.1k) and the
-descriptions of five subagents.
+The toolkit's own cost is about 2k tokens per session: the CLAUDE.md block (~630, ~150 more per profile), the map
+(~1.1k) and the descriptions of six or seven subagents.
 
 ## Install
 
@@ -62,6 +68,10 @@ uvx --from git+https://github.com/kleinnconrad/utilities.toolkit.token token-too
 
 # or from a clone of this repo
 python -m token_toolkit install /path/to/project --profile cad
+
+# profiles combine: a data pipeline, a prediction project
+python -m token_toolkit install /path/to/pipeline --profile data
+python -m token_toolkit install /path/to/model --profile data --profile ml
 ```
 
 Then:
@@ -85,13 +95,13 @@ CLAUDE.md                          + a managed block (between <!-- tkit:start --
 .gitignore                         + .claude/cache/
 .claude/
 ├── tkit.toml                      the project's configuration (generated, then yours)
-├── settings.json                  + two hooks, two permission rules, one env variable (merged, nothing else touched)
+├── settings.json                  + two hooks, permission rules, one env variable (merged, nothing else touched)
 ├── tkit/
 │   ├── tkit.py                    the tool: look-ups, targets, hooks (standard library only)
 │   ├── bin/tkit, bin/hook         launchers that find a Python
-│   ├── profiles/cad.py, cad.toml  the profile's plugin and defaults
+│   ├── profiles/<name>.py, .toml  the profiles' plugins and defaults
 │   └── manifest.json              what was installed, to update and uninstall cleanly
-├── agents/                        Explore, task-runner, doc-sync, change-reviewer (+ cad-visual-check)
+├── agents/                        Explore, deep-search, task-runner, doc-sync, change-reviewer (+ cad-visual-check, data-probe)
 ├── skills/                        tkit-tune, slim-claude-md (+ cad-release)
 └── cache/tkit/                    index, logs, results, ledgers (gitignored)
 ```
@@ -118,7 +128,8 @@ under 200 lines; `@imports` don't help, because imported files load along with t
 
 A `SessionStart` hook injects `tkit map` at startup, after `/clear` and after compaction. It holds every Python
 file with its size and the first sentence of its docstring, the docs with their sections, the targets with their
-state ("stale: params.py changed"), the last commits and uncommitted files. It is built from Python's `ast` and
+state ("stale: params.py changed"), the data folders (file count, size, subfolders), the last commits and
+uncommitted files. It is built from Python's `ast` and
 cached by modification time, which takes 0.1 s and no model tokens. Docstrings are the summaries, so they are
 written once, stay in the code, and never cost tokens to regenerate. `tkit doctor` lists files without one.
 
@@ -147,7 +158,8 @@ something it really needs.
 |---|---|---|
 | large file | a whole-file `Read` of a text file over `large_file_lines` (300) | the file's outline with line ranges |
 | duplicate read | re-reading a file (or range) that is unchanged since this agent read it | "still in your context" |
-| artifacts | `Read`, `cat`, `Grep` content of STEP/STL/DXF/... (`artifact_globs`) | "`tkit info FILE`" (a `Read` with `limit` <= 200 or `head -n` passes) |
+| artifacts | `Read`, `cat`, `Grep` content of STEP/STL/DXF/..., data files (`artifact_globs`) | "`tkit info FILE`" (a `Read` with `limit` <= 200, `head -n`, a Grep with `head_limit` <= 20 and any text file under 4 KB pass) |
+| data folders | a content `Grep` whose scope includes a folder of artifact globs (e.g. the whole repo with `data/`), refused once | "narrow it to the code: path `src`, glob `*.py` or `!data/**`" |
 | big `cat` | `cat`, `less`, ... of a large text file as the last stage of a command | the outline |
 | target command | running a configured target's command by hand | "`tkit run NAME`" |
 
@@ -160,8 +172,11 @@ afterwards the content really is gone. A broken or slow hook never blocks: any e
 
 A target is a named command in `tkit.toml` (`[targets.front] cmd = "uv run python scripts/build.py out"`).
 
-- **Inputs** are the import closure of its Python script (found with `ast`) plus extra `inputs` globs. `tkit run`
-  hashes them. If they and the command are unchanged since the last passing run, it answers "up to date" in 0.1 s.
+- **Inputs** are the import closure of its Python script (found with `ast`), its `inputs` globs and the import
+  closure of every Python file among them: the inputs of a `tests` target are its test files plus the modules they
+  import. `tkit run` hashes them. If they and the command are unchanged since the last passing run, it answers
+  "up to date" in 0.1 s. Write a glob for a whole folder as `dir/**/*` (`dir/**` matches only folders before
+  Python 3.13).
   `tkit run affected` runs every target whose inputs changed; `requires` runs prerequisite targets first.
 - **Output** goes to a log file. Claude sees one line with verdict, time and log path; the lines that matter
   (errors, warnings, the `success` line, your `summary` patterns, the CAD check words); and on failure the last 20
@@ -185,16 +200,27 @@ the main context and run on a cheaper model
 | who | model | CLAUDE.md | does |
 |---|---|---|---|
 | main conversation | your choice (default Opus, medium effort) | yes | design decisions, edits to the code |
-| `Explore` | Haiku, low effort | no | searches. It replaces the built-in Explore, which runs on Opus with a subscription |
+| `Explore` | Haiku, low effort | no | locating: where a name is defined or used, which files do X. It replaces the built-in Explore, which runs on Opus with a subscription |
+| `deep-search` | main model (`inherit`) | no | hard searches that need judgment: how or why something works, the cause of a bug |
 | `task-runner` | Haiku, low effort | no | `tkit run` / `publish`, reads logs on failure, reports in <= 12 lines |
 | `doc-sync` | Sonnet, low effort | yes (doc rules) | brings READMEs, tables and numbers in line with a change |
 | `change-reviewer` | Sonnet | yes | independent review of the diff against the requirements |
 | `cad-visual-check` (cad) | Sonnet, medium effort | no | judges preview renders for one visual question |
+| `data-probe` (data) | Sonnet, low effort | no | answers one question about data files or model outputs with aggregate queries |
 | any other subagent | Sonnet (`CLAUDE_CODE_SUBAGENT_MODEL`) | yes | general-purpose work Claude delegates |
 
 Claude picks a subagent by its description; the CLAUDE.md block tells it which one is for what. Each one is told
 to answer briefly, because what a subagent returns lands in the main context. `/usage` shows which subagents use
 what share of your usage.
+
+Searches are split by what they need. Locating something - where `KP_X` is set, which files import `params`, what
+a file contains - is mechanical: `tkit find` and `tkit outline` do most of it, and Haiku is enough. A hard search
+needs judgment: why the build reports an overlap, how a value flows from the config into a record, where a
+behaviour comes from when no name is known, whether two places agree. A small model answers those with confidence
+and often wrong, so they go to `deep-search`, which runs on the main model (`model: inherit` wins over
+`CLAUDE_CODE_SUBAGENT_MODEL`), or Claude does them itself with the look-ups. Explore ends its answer with
+`Needs deep-search: ...` when a question it was given needs judgment, and the CLAUDE.md block tells Claude to pass
+it on.
 
 ### 7. Skills (you start them)
 
@@ -209,11 +235,16 @@ They are set to `disable-model-invocation: true`, so Claude doesn't start them o
 ### 8. What it changes in `.claude/settings.json`
 
 - `hooks.SessionStart` and `hooks.PreToolUse`, both calling `.claude/tkit/bin/hook`;
-- `permissions.allow`: `Bash(tkit *)` and `Bash(sh .claude/tkit/bin/tkit *)`, so look-ups don't ask for approval;
+- `permissions.allow`: the read-only commands (`Bash(tkit find *)`, `outline`, `show`, `map`, `impact`, `info`,
+  `status`, `log`, `wait`, `doctor`, `help`, also as `sh .claude/tkit/bin/tkit ...`), so look-ups don't ask for
+  approval. `tkit run` and `tkit publish` are not pre-approved: they run the commands in `tkit.toml` and copy files;
+- `permissions.ask`: `Edit(**/.claude/tkit.toml)` and `Edit(**/.claude/tkit/**)`, so Claude asks before it changes
+  what `tkit run` executes or what the hooks run, also in `acceptEdits` mode;
 - `env.CLAUDE_CODE_SUBAGENT_MODEL = "sonnet"` (only if you haven't set it), so general-purpose subagents don't run
   on Opus.
 
-Your other settings are left alone. The installer recognises its own entries by the hook path.
+Your other settings are left alone. The installer recognises its own entries by the hook path and the rule texts;
+an update removes the broad `Bash(tkit *)` rules of version 1.0.
 
 ## Using it day to day
 
@@ -244,7 +275,9 @@ doc-sync: "SHOCK_RUN 47 -> 48, shock 64.2 mm at ride height"
 
 ## Configuration: .claude/tkit.toml
 
-All keys are optional. Precedence: built-in defaults < profile defaults < this file.
+All keys are optional. Precedence: built-in defaults < profile defaults < this file. The lists
+`project.artifact_globs`, `project.ignore_dirs`, `project.secret_globs` and `summary.patterns` add up instead: each
+profile and this file extend them, and an entry `"!x"` removes `x` (e.g. `artifact_globs = ["!*.obj"]`).
 
 ```toml
 profiles = ["cad"]
@@ -253,7 +286,8 @@ profiles = ["cad"]
 source_dirs = ["scripts"]                 # Python code: map, find, impact, import closure
 doc_globs = ["*.md", "docs/**/*.md"]      # docs in the map, in `find` and in the outlines
 ignore_dirs = [".venv", "out", "out_*"]   # folder names skipped while scanning (globs)
-artifact_globs = ["*.step", "*.stl"]      # never read raw (the cad profile brings a long list)
+artifact_globs = ["*.step", "*.stl"]      # never read raw (the cad, data and ml profiles bring long lists)
+secret_globs = [".env", "*.pem"]          # never printed by show/outline/info (default: a list of secret files)
 
 [guards]
 large_file_lines = 300        # whole-file Read of a longer file: refused once, with the outline
@@ -261,6 +295,8 @@ duplicate_reads = true        # re-reading an unchanged file: refused once
 artifacts = true              # raw reads of artifact_globs: refused
 direct_target_commands = true # running a target's command by hand: refused once
 small_read_lines = 200        # a Read with limit <= this passes the artifact guard
+small_grep_lines = 20         # a content Grep with head_limit <= this passes the artifact guards
+small_artifact_bytes = 4096   # a text artifact up to this size (no NUL bytes, UTF-8) is read like any file
 
 [map]
 inject = true                 # inject the map at session start
@@ -314,24 +350,30 @@ upkeep
   coverage OLD NEW...              every sentence/bullet of OLD present verbatim in NEW
   init [--profile=cad] [--write] [--force]
   hook session-start|pre-tool      used by Claude Code
+workspace
+  workspace install|uninstall [DIR]   hooks + launcher for a folder with several repositories
+  workspace list [DIR]
 ```
+
+Look-ups only read files inside the project and never print files that match `project.secret_globs` (`.env`,
+keys, credentials): they are pre-approved, so they must not become a way around the Read permissions.
 
 ## Profiles
 
 A profile adds what one kind of project needs on top of the generic core. All profiles live in this repo under
 `token_toolkit/profiles/<name>/`; a project can combine several (`--profile cad --profile ...`).
 
-| | core (every project) | `cad` |
-|---|---|---|
-| map, find, outline, show, impact | yes | |
-| read guards, duplicate-read ledger | yes | |
-| targets: skip, summary, metrics diff, detach, publish | yes | CAD check words in summaries |
-| `info` | images, CSV, notebooks | STEP (solids, products, extent, units), STL (triangles, extent, volume, surface), DXF (entities, extent, circle diameters), 3MF, OBJ |
-| artifacts never read raw | none | STEP, STL, 3MF, DXF, DWG, BREP, IGES, OBJ, PLY, GLB, FCStd, ... |
-| publish compares | bytes, JSON values | STEP without timestamp and style order, DXF without dates and GUIDs |
-| `init` guesses | `tests` target (pytest) | a target per `build*.py` / `export*.py`, success line from its print |
-| subagents | Explore, task-runner, doc-sync, change-reviewer | cad-visual-check |
-| skills | tkit-tune, slim-claude-md | cad-release |
+| | core (every project) | `cad` | `data` | `ml` (with `data`) |
+|---|---|---|---|---|
+| map, find, outline, show, impact | yes | | map lists the data folders | |
+| read guards, duplicate-read ledger | yes | | content searches over data folders refused once | |
+| targets: skip, summary, metrics diff, detach, publish | yes | CAD check words in summaries | | metric lines (AUC, RMSE, Sharpe, ...) in summaries |
+| `info` | images, CSV, notebooks | STEP (solids, products, extent, units), STL (triangles, extent, volume, surface), DXF (entities, extent, circle diameters), 3MF, OBJ | record JSON (one record per line, or records inside an object), JSON Lines, CSV/TSV (delimiter and preamble found): records, fields, fill, ranges, frequent values; Parquet (rows, row groups, columns from the footer), SQLite (tables, rows), XLSX (sheets, size) | pickle/joblib (the classes referenced, read from the opcodes, never loaded; dangerous references flagged), PyTorch zip, `.npy`/`.npz`, safetensors |
+| artifacts never read raw | none | STEP, STL, 3MF, DXF, DWG, BREP, IGES, OBJ, PLY, GLB, FCStd, ... | `data/**` (JSON, JSONL, CSV, XML, ...), Parquet, Feather, SQLite, DuckDB, XLSX, HDF5, archives | pickle, joblib, torch, ONNX, Keras, NumPy, safetensors, `mlruns/`, `wandb/` |
+| publish compares | bytes, JSON values | STEP without timestamp and style order, DXF without dates and GUIDs | | |
+| `init` guesses | `tests` target (pytest; inputs: tests, code, config, README if the tests read it), `lint` target (ruff) | a target per `build*.py` / `export*.py`, success line from its print | notes on data folders outside `data/` | notes on training and evaluation scripts |
+| subagents | Explore, deep-search, task-runner, doc-sync, change-reviewer | cad-visual-check | data-probe | |
+| skills | tkit-tune, slim-claude-md | cad-release | | |
 
 ### Adding a profile
 
@@ -348,6 +390,33 @@ token_toolkit/profiles/<name>/
 
 Plugins use the standard library only, never raise (return a message instead), and are tested in `tests/`.
 
+## Several repositories in one session
+
+Claude Code loads hooks and permission rules only from the `.claude/` folder of the directory a session starts in,
+not from additional directories (`--add-dir`, or Claude Code on the web with several repositories); from those it
+loads subagents and skills, and CLAUDE.md only with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
+([settings](https://code.claude.com/docs/en/settings.md)). A session that starts in a folder holding several
+repositories would therefore get none of the guards and no map.
+
+`token-toolkit workspace DIR` (or `python3 REPO/.claude/tkit/tkit.py workspace install DIR`, from any repository
+with the kit) gives that folder its own `.claude/settings.json` hooks and a `tkit` launcher:
+
+- the `PreToolUse` hook finds the repository of each call (the file read, the search path, the folder a command
+  `cd`s into, the working directory) and applies that repository's guards and configuration;
+- `tkit` runs the copy of the repository that holds the current directory;
+- the `SessionStart` hook lists the repositories that use tkit and tells Claude to `cd` into one and run
+  `tkit map` there, instead of injecting a dozen maps;
+- a content Grep over several repositories at once is refused once ("narrow it to one repository").
+
+Only the repositories present at install are used (`.claude/tkit-workspace/repos.txt`); see Risks and safeguards.
+
+In Claude Code on the web the folder is rebuilt for every session, so the command belongs into the environment's
+setup script, e.g.:
+
+```bash
+for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit/tkit.py" workspace install "$PWD"; break; fi; done
+```
+
 ## Claude Code on the web, Codespaces, Windows
 
 - **On the web and in Codespaces** the repository is cloned fresh. Everything the kit needs is committed under
@@ -358,6 +427,38 @@ Plugins use the standard library only, never raise (return a message instead), a
 - **Windows**: Claude Code runs hook commands in Git Bash, which runs the `sh` launchers; the PATH entry is written
   in Git Bash form. Without Git Bash the hooks don't run, and `python .claude/tkit/tkit.py ...` still works by hand.
   `--detach` uses a detached process group there.
+
+## Risks and safeguards
+
+- **Committed hooks run code.** `.claude/settings.json` makes Claude Code run `.claude/tkit/tkit.py` at session
+  start and before every Read, Grep and Bash call, in every session of every person who opens the repository. Anyone
+  who can change that file in a branch you open can run code on your machine. Review changes to `.claude/` like
+  code, in particular in pull requests from others and in public repositories.
+- **The workspace runs the repositories' code.** In workspace mode the hooks run the `tkit.py` of the repository a
+  call concerns, but only of the repositories that were there at `workspace install` (`repos.txt`): a repository
+  cloned later or a folder elsewhere is never run, and the `tkit` launcher ignores it too. Run the install again
+  after adding a repository you trust.
+- **`tkit run` runs what `tkit.toml` says.** The approval prompt shows `tkit run tests`, not the command behind it.
+  Therefore `tkit run`/`publish` are not pre-approved, and edits to `.claude/tkit.toml` and `.claude/tkit/` ask
+  first (`permissions.ask`). With `bypassPermissions` none of this asks.
+- **Look-ups are pre-approved**, so they only read project files and never print secrets files (see Commands):
+  `find` and the map skip files of `secret_globs`, and `log`/`wait` take only target and job names, never paths.
+- **Pickles.** The `ml` profile reads pickle files opcode by opcode and never loads them; `data-probe` is told not
+  to load pickles the project did not create. Its warning on references such as `os.system` or `eval` is a hint, not
+  a check: a crafted pickle can hide them, so the summary says so when it finds none.
+- **Refusals cost a turn.** A guard refuses once with an outline or a hint; a repeated call goes through. A refusal
+  says "still in your context" only for files this agent read unchanged; Claude Code can drop old tool results
+  without telling hooks, so the escape (repeat the call) stays necessary.
+- **Cheaper models answer.** Explore and task-runner run on Haiku, data-probe, doc-sync and change-reviewer on
+  Sonnet, and `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` sets the default for other subagents. Hard searches go to
+  `deep-search` on the main model (see "Subagents and models"), but Claude decides which search is hard: if an answer looks
+  wrong, ask for `deep-search` by name. For a review on the main model, change `model:` in
+  `.claude/agents/change-reviewer.md` to `inherit`. `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` overrides every `model:`
+  field, `inherit` included.
+- **Stale results.** A target is skipped when its inputs are unchanged. Its inputs are the import closure and the
+  `inputs` globs; a file a target reads that is in neither (data, a template) must be added to `inputs`, or the
+  target answers "up to date" after a change. Globs skip ignored folders (`out`, `build`, `__pycache__`, ...) unless
+  they name the folder (`out/stl/*.stl` counts). `tkit run NAME --force` always runs.
 
 ## Limits
 
@@ -373,9 +474,11 @@ Plugins use the standard library only, never raise (return a message instead), a
 
 ```bash
 uv sync                    # Python 3.11+, dev dependency: pytest
-uv run pytest              # installs the kit into a fake CAD project and drives it like Claude would
+uv run pytest              # installs the kit into fake CAD, data and multi-repo projects and drives it like Claude would
 ```
 
 - `token_toolkit/core/tkit/tkit.py` must stay standard-library only and run on Python 3.11.
+- `tests/fixtures/small.parquet` was written with pyarrow (3 rows, 2 row groups, nested columns); the tests only
+  read it.
 - CI runs the tests on Linux and Windows with Python 3.11 and 3.13 (`.github/workflows/tests.yml`).
 - Dependabot opens weekly pull requests for the uv dependencies and the GitHub Actions (`.github/dependabot.yml`).
