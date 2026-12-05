@@ -14,7 +14,9 @@ You install it once per project and commit the result. From then on Claude Code:
 4. **runs builds and tests through a wrapper** that skips them when nothing they depend on changed, and returns a
    summary plus what changed in the results, with the full log on disk;
 5. **hands searching, running and doc chores to subagents on Haiku and Sonnet**, so the main model (Opus) spends its
-   tokens on design decisions; hard searches, the ones that need judgment, go to a subagent on the main model.
+   tokens on design decisions; hard searches, the ones that need judgment, go to a subagent on the main model;
+6. **shows what the session costs** in the status line (cost, context size, cost per request) and, when a large
+   conversation moves on to a new task, **offers a handover** to a fresh conversation.
 
 Everything is plain Python (standard library, 3.11+) and Markdown, copied into the project. Nothing has to be
 installed on the machine that runs Claude Code, so it works the same locally, in a Codespace and in Claude Code on
@@ -24,6 +26,7 @@ the web.
 
 - [What it saves](#what-it-saves)
 - [Measuring the savings: tkit savings](#measuring-the-savings-tkit-savings)
+- [Status line and handover](#status-line-and-handover)
 - [Install](#install)
 - [How it works](#how-it-works)
 - [Using it day to day](#using-it-day-to-day)
@@ -111,6 +114,71 @@ session-start map saves (the exploration it replaces leaves no trace). Claude Co
 `cleanupPeriodDays` (30 days by default); in Claude Code on the web they disappear with the container, so run it
 before the session ends.
 
+## Status line and handover
+
+**Status line.** The installer sets Claude Code's `statusLine` to `tkit statusline`, unless the project has one of
+its own (`--no-statusline` leaves it out). It uses no model tokens: Claude Code runs it after each event and every 60
+seconds and passes it the session data. Example from a long session:
+
+```
+Opus 5.5 · $26.50 · ctx 215k (22%) · $0.043/request · /handover saves $0.23
+```
+
+| part | meaning |
+|---|---|
+| `$26.50` | cost of the session so far, subagents included (Claude Code's own figure) |
+| `ctx 215k (22%)` | tokens the next request sends, and their share of the model's context window |
+| `$0.043/request` | what reading this context from the prompt cache costs, per request, before output |
+| `cache cold: next request $1.44` | shown instead when the cache has expired (5 minutes or 1 hour without a request): the next request writes the whole context again, at 1.25 or 2 x the input price |
+| `/handover saves $0.23` | a handover to a fresh conversation would pay: net saving over the next task (see below) |
+
+A project setting overrides a status line in your user settings (`~/.claude/settings.json`). To keep yours, install
+or update with `--no-statusline`, or call `tkit statusline` from your own script. The Claude Code documentation
+describes the status line for the terminal; it does not say whether the web, desktop and mobile apps show it.
+
+**Handover.** Every request re-reads the whole conversation. Once a task is finished, its details are carried along
+for nothing, and `/clear` drops them together with what the next task needs (goal, decisions, open steps). The
+handover keeps the second part:
+
+1. When a handover would pay (rule below), the UserPromptSubmit hook adds a short note with the figures to your
+   message, once and again every 50k tokens more. If your message starts a new task, Claude asks in one sentence
+   whether to hand over.
+2. You agree, or type `/handover` at any time. Claude writes `.claude/cache/tkit/handover.md` (at most 400 words):
+   goal, results, state (branch, uncommitted changes), rules that still apply, next steps, files to start with.
+3. You type `/clear`. The SessionStart hook loads the file with the map into the new conversation, once (it is
+   renamed to `handover-used.md`) and only if it is younger than `handover.max_age_hours`. A new session started on
+   the same machine loads it as well.
+4. You send your next message; Claude continues from the handover.
+
+Claude cannot start the new conversation itself: no tool and no hook output can run `/clear`, so step 3 is yours. In
+Claude Code on the web, `/clear` starts a fresh conversation in the same cloud session, so the container, its files
+and uncommitted changes stay. A new cloud session would start in a fresh container without them; therefore the
+handover uses `/clear` and not a new session.
+
+When it pays. The fresh start is the first request of the session, read from the transcript: its size, and the part
+that was not read from the cache (the system prompt and the tool definitions usually are). For the next task of
+`next_task_requests` requests (20):
+
+- saving: each request reads (context - fresh start - 1k for the handover) tokens less, at the cache read price;
+- cost, once: two extra requests on the current context (Claude asks, Claude writes the handover), about 1.5k output
+  tokens, and the cache write of the new start (its uncached part plus the handover, 2 x the input price for the
+  1-hour cache).
+
+The hint comes when the saving exceeds the cost by `min_gain_usd` ($0.10). Figures for a session that started with
+80k tokens, 24k of them not cached (net saving over 20 requests):
+
+| model | 150k | 200k | 300k |
+|---|---|---|---|
+| Opus 5.5 | -$0.01 | +$0.17 (hint) | +$0.53 (hint) |
+| Fable 5.2 | -$0.23 | -$0.05 | +$0.31 (hint) |
+| Sonnet 5.5 | -$0.00 | +$0.09 | +$0.27 (hint) |
+| Opus 4 | +$0.79 (hint) | +$2.14 (hint) | +$4.84 (hint) |
+
+Fable 5.2 pays off later than Opus 5.5 because its cache writes cost twice as much at the same read price. A break
+longer than the cache lifetime makes every option expensive: the first request after it writes the whole context
+again ($1.72 for 215k on Opus 5.5, shown as `cache cold` in the status line); a handover before the break limits
+that to the fresh start.
+
 ## Install
 
 Python 3.11+ on the machine where you install it. Profiles: `token-toolkit profiles`.
@@ -138,7 +206,7 @@ Then:
 3. If `tkit doctor` flags CLAUDE.md as too long, run **`/slim-claude-md`**.
 
 Update to a newer version: `token-toolkit update /path/to/project` (it keeps your `tkit.toml` and every kit file you
-changed; `--force` overwrites them). Remove it: `token-toolkit uninstall /path/to/project` (`--purge` also deletes
+changed; `--force` overwrites them; a status line you removed stays removed, `--statusline` sets it again). Remove it: `token-toolkit uninstall /path/to/project` (`--purge` also deletes
 `tkit.toml`); that restores `settings.json` and CLAUDE.md to what they were without the kit.
 
 What the installer writes into a project:
@@ -148,15 +216,15 @@ CLAUDE.md                          + a managed block (between <!-- tkit:start --
 .gitignore                         + .claude/cache/
 .claude/
 ├── tkit.toml                      the project's configuration (generated, then yours)
-├── settings.json                  + two hooks, permission rules, one env variable (merged, nothing else touched)
+├── settings.json                  + three hooks, the status line, permission rules, one env variable (merged)
 ├── tkit/
-│   ├── tkit.py                    the tool: look-ups, targets, hooks (standard library only)
+│   ├── tkit.py                    the tool: look-ups, targets, hooks, status line (standard library only)
 │   ├── bin/tkit, bin/hook         launchers that find a Python
 │   ├── profiles/<name>.py, .toml  the profiles' plugins and defaults
 │   └── manifest.json              what was installed, to update and uninstall cleanly
 ├── agents/                        Explore, deep-search, task-runner, doc-sync, change-reviewer (+ cad-visual-check, data-probe)
-├── skills/                        tkit-tune, slim-claude-md (+ cad-release)
-└── cache/tkit/                    index, logs, results, ledgers (gitignored)
+├── skills/                        tkit-tune, slim-claude-md, handover (+ cad-release)
+└── cache/tkit/                    index, logs, results, ledgers, handover (gitignored)
 ```
 
 ## How it works
@@ -305,12 +373,16 @@ it on.
 | `/tkit-tune` | once after installing: complete `tkit.toml` |
 | `/slim-claude-md` | split an oversized CLAUDE.md without losing a rule (checked by `tkit coverage`) |
 | `/cad-release` (cad) | rebuild all, publish, renders if needed, docs, review. It runs on Sonnet and leaves the mechanical steps to Haiku |
+| `/handover` | write a handover for a fresh conversation, then you type `/clear` (see "Status line and handover") |
 
-They are set to `disable-model-invocation: true`, so Claude doesn't start them on its own.
+The first three are set to `disable-model-invocation: true`, so Claude doesn't start them on its own. Claude starts
+`/handover` when you agree to a handover it offered.
 
 ### 8. What it changes in `.claude/settings.json`
 
-- `hooks.SessionStart` and `hooks.PreToolUse`, both calling `.claude/tkit/bin/hook`;
+- `hooks.SessionStart`, `hooks.PreToolUse` and `hooks.UserPromptSubmit` (the handover hint), all calling
+  `.claude/tkit/bin/hook`;
+- `statusLine`: `tkit statusline`, only if the project has no status line of its own;
 - `permissions.allow`: the read-only commands (`Bash(tkit find *)`, `outline`, `show`, `map`, `impact`, `info`,
   `status`, `log`, `wait`, `doctor`, `help`, also as `sh .claude/tkit/bin/tkit ...`), so look-ups don't ask for
   approval. `tkit run` and `tkit publish` are not pre-approved: they run the commands in `tkit.toml` and copy files;
@@ -327,7 +399,8 @@ an update removes the broad `Bash(tkit *)` rules of version 1.0.
 What you do yourself still matters most ([best practices](https://code.claude.com/docs/en/best-practices.md)):
 
 - **One task per session.** `/clear` between unrelated tasks. A long session re-sends its whole history with every
-  turn. The map comes back after `/clear`, so starting fresh is cheap.
+  turn. The map comes back after `/clear`, so starting fresh is cheap; `/handover` first keeps what the next task
+  needs.
 - **Compact with a focus** when a session must go on: `/compact keep the knuckle changes and the open checks`.
 - **Effort and model per task.** The default (Opus, medium effort) suits design work. Use `/effort high` for tricky
   geometry or kinematics, and `/effort low` or `/model sonnet` for doc edits, renames, small fixes.
@@ -372,12 +445,19 @@ artifacts = true              # raw reads of artifact_globs: refused
 direct_target_commands = true # running a target's command by hand: refused once
 weigh_refusals = true         # large file, duplicate read and big cat guards refuse only if it pays (see Guards)
 expected_requests = 20        # requests that still follow in a session (value of a token kept out of the context)
-
-[savings.prices]              # tkit savings and the refusal weighing: $ per M tokens [input, output, cache read]
-"claude-opus-5-5" = [4, 20, 0.2]   # model id prefix; the built-in table holds the prices of 2026-11
 small_read_lines = 200        # a Read with limit <= this passes the artifact guard
 small_grep_lines = 20         # a content Grep with head_limit <= this passes the artifact guards
 small_artifact_bytes = 4096   # a text artifact up to this size (no NUL bytes, UTF-8) is read like any file
+
+[savings.prices]              # tkit savings, the refusal weighing, the status line: $ per M tokens
+"claude-opus-5-5" = [4, 20, 0.2]   # [input, output, cache read] by model id prefix; built in: prices of 2026-11
+
+[handover]
+hint = true                   # Claude offers a handover when it pays and a new task starts (status line too)
+next_task_requests = 20       # requests the next task is expected to take (the saving is counted over these)
+min_gain_usd = 0.10           # the net saving at which the hint comes
+hint_step = 50000             # the hint comes again after this many tokens more
+max_age_hours = 12            # an older handover file is not loaded
 
 [map]
 inject = true                 # inject the map at session start
@@ -430,7 +510,8 @@ upkeep
   doctor                           always-loaded size, large files, docstrings, hooks, agents, MCP, targets
   coverage OLD NEW...              every sentence/bullet of OLD present verbatim in NEW
   init [--profile=cad] [--write] [--force]
-  hook session-start|pre-tool      used by Claude Code
+  hook session-start|pre-tool|user-prompt   used by Claude Code
+  statusline                       the status line (model, cost, context, $ per request), used by Claude Code
   savings [ID] [-v] [--list[=N]] [--json] [--dir=PATH]   cost and savings of a session, from its transcript
 workspace
   workspace install|uninstall [DIR]   hooks + launcher for a folder with several repositories
@@ -558,6 +639,12 @@ for d in */; do if [ -f "$d.claude/tkit/tkit.py" ]; then python3 "$d.claude/tkit
 - `tkit savings` measures cost and usage; its savings are estimates by the rules in its section.
 - The big `cat` guard reads the command with a shell-like parser (quotes, `|`, `&&`, `;`, `&`, newlines, `cd`,
   here-documents, redirections). Subshells, `$(...)`, variables and aliases are not followed.
+- The status line and the handover hint estimate costs from the context size and the model's cache prices; output
+  and new input come on top. The handover rule assumes the next task takes `next_task_requests` requests and that
+  the new conversation starts like the current one did; a model without a known price gets no hint. The status line runs in the project of the session: in workspace
+  mode (several repositories) there is no status line and no handover.
+- The handover file lives in the project folder: two sessions in the same folder on the same machine share it, and
+  the one that starts first after it was written loads it.
 - The kit adds about 3k tokens to every request (its CLAUDE.md block, the subagent list, the map): $0.14 in the
   172-request session above. `tkit savings` shows whether a session paid it back.
 

@@ -1,7 +1,7 @@
 """token-toolkit: install, update or remove tkit (the token toolkit for Claude Code) in a project.
 
-    token-toolkit install PROJECT [--profile cad] [--force] [--dry-run] [--no-claude-md]
-    token-toolkit update PROJECT [--force]
+    token-toolkit install PROJECT [--profile cad] [--force] [--dry-run] [--no-claude-md] [--[no-]statusline]
+    token-toolkit update PROJECT [--force] [--[no-]statusline]
     token-toolkit uninstall PROJECT [--purge]
     token-toolkit workspace DIR [--uninstall]
     token-toolkit profiles
@@ -27,6 +27,7 @@ PROFILES = PKG / "profiles"
 START = "<!-- tkit:start"
 END = "<!-- tkit:end -->"
 HOOK_MARK = ".claude/tkit/bin/hook"
+STATUS_MARK = ".claude/tkit/bin/tkit"  # in the command of tkit's statusLine
 # permission rules of earlier versions, removed on update: `Bash(tkit *)` also pre-approved `tkit run`, i.e. every
 # command in .claude/tkit.toml
 LEGACY_RULES = ["Bash(tkit *)", "Bash(sh .claude/tkit/bin/tkit *)"]
@@ -84,12 +85,26 @@ class Writer:
             shutil.rmtree(path) if path.is_dir() else path.unlink()
 
 
-def merge_settings(proj: Path, w: Writer, remove: bool = False):
+def _tkit_statusline(sl) -> bool:
+    return isinstance(sl, dict) and STATUS_MARK in str(sl.get("command", "")) and "statusline" in str(sl.get("command", ""))
+
+
+def _read_settings(proj: Path) -> dict:
     path = proj / ".claude" / "settings.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except ValueError as exc:
         raise SystemExit(f"{path} is not valid JSON ({exc}); fix it and run again")
+    if not isinstance(data, dict):
+        raise SystemExit(f"{path} does not hold a JSON object; fix it and run again")
+    return data
+
+
+def merge_settings(proj: Path, w: Writer, remove: bool = False, statusline: bool = True) -> bool:
+    """Merge tkit's hooks, permissions, env and status line into the project settings (or take them out); a status
+    line of the user's own is never replaced. Returns whether tkit's status line is set afterwards."""
+    path = proj / ".claude" / "settings.json"
+    data = _read_settings(proj)
     frag = json.loads((CORE / "settings.json").read_text(encoding="utf-8"))
     before = json.dumps(data, sort_keys=True)
     hooks = data.get("hooks", {})
@@ -130,9 +145,20 @@ def merge_settings(proj: Path, w: Writer, remove: bool = False):
             data["permissions"].pop(kind)
     if "permissions" in data and not data["permissions"]:
         del data["permissions"]
+    sl = data.get("statusLine")
+    if remove or not statusline:
+        if _tkit_statusline(sl):
+            del data["statusLine"]
+    elif sl is None:
+        data["statusLine"] = frag["statusLine"]
+    elif _tkit_statusline(sl):  # keep what the user set (padding, refreshInterval), bring the command up to date
+        data["statusLine"] = {**frag["statusLine"], **sl, "command": frag["statusLine"]["command"]}
+    else:
+        w.log.append("kept your own statusLine in .claude/settings.json (tkit's: `tkit statusline`)")
     if json.dumps(data, sort_keys=True) != before:
         w.write(path, json.dumps(data, indent=2) + "\n",
-                f"{'cleaned' if remove else 'merged'} .claude/settings.json (hooks, permissions, env)")
+                f"{'cleaned' if remove else 'merged'} .claude/settings.json (hooks, permissions, env, status line)")
+    return _tkit_statusline(data.get("statusLine"))
 
 
 def claude_md_block(profiles: list[str]) -> str:
@@ -176,7 +202,8 @@ def _profiles_from_config(proj: Path) -> list[str] | None:
     return re.findall(r"[\"']([^\"']+)[\"']", m.group(1)) if m else []
 
 
-def install(project: str, profiles: list[str] | None, force=False, dry=False, claude_md=True) -> int:
+def install(project: str, profiles: list[str] | None, force=False, dry=False, claude_md=True,
+            statusline: bool | None = None) -> int:
     proj = Path(project).resolve()
     if not proj.is_dir():
         raise SystemExit(f"{proj} is not a directory")
@@ -212,7 +239,10 @@ def install(project: str, profiles: list[str] | None, force=False, dry=False, cl
     if not dry and os.name == "posix":
         for f in (proj / ".claude" / "tkit" / "bin").glob("*"):
             f.chmod(0o755)
-    merge_settings(proj, w)
+    if statusline is None:  # keep the earlier choice: a status line the user removed or replaced stays as it is
+        prev = manifest.get("statusline")
+        statusline = prev is None or (prev is True and _tkit_statusline(_read_settings(proj).get("statusLine")))
+    statusline = merge_settings(proj, w, statusline=statusline)
     if claude_md:
         update_claude_md(proj, profiles, w)
     ensure_gitignore(proj, w)
@@ -231,8 +261,8 @@ def install(project: str, profiles: list[str] | None, force=False, dry=False, cl
         new = re.sub(r"(?m)^profiles\s*=.*$", line, text) if re.search(r"(?m)^profiles\s*=", text) else f"{line}\n{text}"
         if new != text:
             w.write(cfg, new, f"set {line} in .claude/tkit.toml")
-    w.write(proj / MANIFEST, json.dumps({"version": version(), "profiles": profiles, "files": new_manifest}, indent=1)
-            + "\n", f"wrote {MANIFEST}")
+    w.write(proj / MANIFEST, json.dumps({"version": version(), "profiles": profiles, "statusline": statusline,
+                                         "files": new_manifest}, indent=1) + "\n", f"wrote {MANIFEST}")
     print(f"{'[dry run] ' if dry else ''}tkit {version()} -> {proj} (profiles: {', '.join(profiles) or 'core only'})")
     for line in w.log:
         print(f"  {line}")
@@ -285,6 +315,11 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("project", nargs="?", default=".")
         sp.add_argument("--force", action="store_true", help="overwrite kit files you changed")
         sp.add_argument("--dry-run", action="store_true")
+        sl = sp.add_mutually_exclusive_group()
+        sl.add_argument("--statusline", dest="statusline", action="store_const", const=True, default=None,
+                        help="set tkit's status line (cost, context, $ per request) unless you have your own")
+        sl.add_argument("--no-statusline", dest="statusline", action="store_const", const=False,
+                        help="leave the status line out (default: keep the earlier choice)")
         if name == "install":
             sp.add_argument("--profile", action="append", help=f"one of: {', '.join(available_profiles())} (repeatable)")
             sp.add_argument("--no-claude-md", action="store_true", help="don't add the tkit block to CLAUDE.md")
@@ -308,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "uninstall":
         return uninstall(a.project, a.purge, a.dry_run)
     profiles = [x for p in (getattr(a, "profile", None) or []) for x in p.split(",")] or None
-    return install(a.project, profiles, a.force, a.dry_run, not getattr(a, "no_claude_md", False))
+    return install(a.project, profiles, a.force, a.dry_run, not getattr(a, "no_claude_md", False), a.statusline)
 
 
 if __name__ == "__main__":

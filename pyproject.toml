@@ -1,6 +1,6 @@
 [project]
 name = "utilities-toolkit-token"
-version = "1.5.0"
+version = "1.6.0"
 description = "Token-saving toolkit for Claude Code in Python projects: project map, read guards, summarised builds and tests, cheap subagents; profiles per kind of project (cad, data, ml)."
 readme = "README.md"
 requires-python = ">=3.11"

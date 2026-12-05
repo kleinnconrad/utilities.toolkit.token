@@ -149,6 +149,8 @@ def test_install_merges_and_is_idempotent(proj: Path):
     assert "Edit(**/.claude/tkit.toml)" in s["permissions"]["ask"]
     assert s["hooks"]["Stop"][0]["hooks"][0]["command"] == "echo mine"
     assert any(".claude/tkit/bin/hook" in h["command"] for g in s["hooks"]["PreToolUse"] for h in g["hooks"])
+    assert "user-prompt" in s["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert s["statusLine"]["command"].endswith('.claude/tkit/bin/tkit" statusline')
     assert s["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "sonnet"
     for f in ("agents/Explore.md", "agents/task-runner.md", "agents/cad-visual-check.md", "skills/cad-release/SKILL.md",
               "tkit/profiles/cad.py", "tkit/bin/tkit"):
@@ -648,13 +650,14 @@ def test_hard_searches_go_to_the_main_model(proj: Path):
 
 
 # ------------------------------------------------------------------------------------------------- 1.4: cost of refusals
-def _transcript(path: Path, context: int) -> Path:
+def _transcript(path: Path, context: int, model: str | None = None) -> Path:
     """A Claude Code transcript whose last request carried `context` tokens (mostly read from the prompt cache)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     usage = {"input_tokens": 3, "cache_creation_input_tokens": 500, "cache_read_input_tokens": context - 603,
              "output_tokens": 100}
+    msg = {"usage": usage, **({"model": model} if model else {})}
     path.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
-                    + json.dumps({"type": "assistant", "requestId": "r1", "message": {"usage": usage}}) + "\n")
+                    + json.dumps({"type": "assistant", "requestId": "r1", "message": msg}) + "\n")
     return path
 
 
@@ -838,3 +841,154 @@ def test_savings_and_weighing_survive_odd_input(proj: Path, tmp_path: Path):
         {"session_id": "o1", "tool_name": "Read", "transcript_path": str(tr), "tool_input": {"file_path": str(big)}}))
     assert '"deny"' in out                                             # small context: the guard still works
     assert not (proj / ".claude/cache/tkit/hook-errors.log").exists()
+
+
+
+# ------------------------------------------------------------------------------------- status line and handover
+def _status(p: Path, ctx: int, **extra) -> str:
+    d = {"model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"}, "cost": {"total_cost_usd": 1.234},
+         "context_window": {"context_window_size": 1_000_000, "total_input_tokens": ctx,
+                            "current_usage": {"input_tokens": 3, "cache_creation_input_tokens": 997,
+                                              "cache_read_input_tokens": ctx - 1000, "output_tokens": 0}}, **extra}
+    return tkit(p, "statusline", stdin=json.dumps(d)).strip()
+
+
+def test_statusline(proj: Path):
+    # 174k tokens read from the cache at $0.2 per M tokens: $0.035 per request
+    assert _status(proj, 174_000) == "Opus 5.5 · $1.23 · ctx 174k (17%) · $0.035/request"
+    assert _status(proj, 40_000) == "Opus 5.5 · $1.23 · ctx 40k (4%) · $0.008/request"
+    # a cold 1-hour cache: the next request writes the context again at 2 x $4 per M tokens
+    cold = {"prompt_cache": {"caching_observed": True, "warm": False, "ttl": "1h", "recache_tokens_if_cold": 170_000}}
+    assert "cache cold: next request $1.36" in _status(proj, 174_000, **cold)
+    assert tkit(proj, "statusline", stdin="").strip() == "Claude"                       # before the first request
+    assert tkit(proj, "statusline", stdin='{"model": 3, "cost": [], "context_window": {"current_usage": {"input_tokens": "x"}}}').strip() == "Claude"
+    assert tkit(proj, "statusline", stdin="not json").strip() == ""
+
+
+def test_statusline_install_choice(proj: Path):
+    settings = proj / ".claude" / "settings.json"
+    load = lambda: json.loads(settings.read_text())
+    s = load()
+    del s["statusLine"]                                                  # the user removed it: an update keeps it out
+    settings.write_text(json.dumps(s))
+    installer.main(["update", str(proj)])
+    assert "statusLine" not in load()
+    installer.main(["update", str(proj), "--statusline"])                # asked for: back again
+    assert "statusline" in load()["statusLine"]["command"]
+    installer.main(["update", str(proj), "--no-statusline"])
+    assert "statusLine" not in load() and "UserPromptSubmit" in load()["hooks"]
+    s = load()
+    s["statusLine"] = {"type": "command", "command": "~/mine.sh"}        # a status line of the user's own stays
+    settings.write_text(json.dumps(s))
+    installer.main(["update", str(proj), "--statusline"])
+    assert load()["statusLine"]["command"] == "~/mine.sh"
+    installer.main(["uninstall", str(proj)])
+    assert load()["statusLine"]["command"] == "~/mine.sh" and "UserPromptSubmit" not in load().get("hooks", {})
+
+
+def _long_session(path: Path, ctx: int, model: str) -> Path:
+    """A transcript whose first request started with 80k tokens (56k read from the cache, 24k written) and whose
+    last request carried `ctx` tokens."""
+    first = {"input_tokens": 2, "cache_read_input_tokens": 56_000, "cache_creation_input_tokens": 24_000,
+             "output_tokens": 300}
+    last = {"input_tokens": 3, "cache_creation_input_tokens": 500, "cache_read_input_tokens": ctx - 603,
+            "output_tokens": 100}
+    path.write_text("".join(json.dumps(x) + "\n" for x in (
+        {"type": "user", "message": {"content": "hi"}},
+        {"type": "assistant", "requestId": "r1", "message": {"model": model, "usage": first}},
+        {"type": "assistant", "requestId": "r2", "message": {"model": model, "usage": last}})))
+    return path
+
+
+def test_handover_hint_when_it_pays(proj: Path, tmp_path: Path):
+    tr = tmp_path / "t.jsonl"
+
+    def prompt(ctx: int, sid: str = "h1", model: str = "claude-opus-5-5") -> str | None:
+        _long_session(tr, ctx, model)
+        out = hook(proj, "user-prompt", {"session_id": sid, "transcript_path": str(tr), "prompt": "next"})
+        return out["hookSpecificOutput"]["additionalContext"] if out else None
+
+    # Opus 5.5 at 160k: 20 requests x 79k tokens less x $0.2/M = $0.32 saved; once: 2 x 160k x $0.2/M + 1.5k x $20/M
+    # + 25k x $8/M = $0.29. Net $0.02, below min_gain_usd ($0.10): no hint
+    assert prompt(160_000) is None
+    note = prompt(200_000)                                               # $0.48 against $0.31: net $0.17
+    assert note and "200k tokens" in note and "about 81k" in note and "$0.48 against $0.31 once (net $0.17)" in note
+    assert "/clear" in note
+    assert prompt(220_000) is None                                       # once, then again 50k later
+    assert prompt(255_000) and prompt(120_000) is None
+    assert prompt(200_000, "h2", "claude-sonnet-5-5") is None            # half the price: net $0.08 only
+    assert prompt(400_000, "h3", "unknown-model") is None
+    assert hook(proj, "user-prompt", {"session_id": "h4"}) is None       # no transcript
+    # the status line shows the net saving, from the same figures
+    assert _status(proj, 200_000, session_id="h1", transcript_path=str(tr)).endswith("· /handover saves $0.17")
+    assert "/handover" not in _status(proj, 160_000, session_id="h1", transcript_path=str(tr))
+    cfg = proj / ".claude" / "tkit.toml"
+    cfg.write_text(cfg.read_text().replace('profiles = ["cad"]', 'profiles = ["cad"]\n\n[handover]\nhint = false', 1))
+    assert prompt(400_000, "h5") is None
+    assert "/handover" not in _status(proj, 400_000, session_id="h1", transcript_path=str(tr))
+
+
+def test_handover_loaded_once_after_clear(proj: Path):
+    cache = proj / ".claude" / "cache" / "tkit"
+    cache.mkdir(parents=True, exist_ok=True)
+    hand = cache / "handover.md"
+
+    def start(source: str) -> str:
+        out = hook(proj, "session-start", {"session_id": "c1", "source": source})
+        return out["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    hand.write_text("## Goal\nShip the box.\n")
+    assert "Ship the box" not in start("compact")                        # only after /clear or at a new start
+    ctx = start("clear")
+    assert "tkit map" in ctx and "Handover from the previous conversation" in ctx and "Ship the box" in ctx
+    assert not hand.exists() and (cache / "handover-used.md").is_file()
+    assert "Ship the box" not in start("clear")                          # loaded once
+    hand.write_text("## Goal\nOld work.\n")
+    old = time.time() - 13 * 3600
+    os.utime(hand, (old, old))
+    assert "Old work" not in start("startup") and hand.exists()          # older than max_age_hours: left alone
+    hand.write_text("x" * 20_000)
+    assert "[cut: the full text is in .claude/cache/tkit/handover-used.md]" in start("startup")
+    assert (proj / ".claude" / "skills" / "handover" / "SKILL.md").is_file()
+
+
+def test_handover_and_statusline_survive_odd_input(proj: Path, tmp_path: Path):
+    tr = _long_session(tmp_path / "sess-x.jsonl", 200_000, "claude-opus-5-5")
+    cfg = proj / ".claude" / "tkit.toml"
+    base = cfg.read_text()
+    # numbers that are not numbers fall back to the defaults
+    cfg.write_text(base.replace('profiles = ["cad"]', 'profiles = ["cad"]\n\n[handover]\nnext_task_requests = "abc"\n'
+                                'min_gain_usd = "x"\nhint_step = 0.5\nmax_age_hours = "y"', 1))
+    out = hook(proj, "user-prompt", {"transcript_path": str(tr)})       # no session id: keyed by the transcript
+    assert out and "net $0.17" in out["hookSpecificOutput"]["additionalContext"]
+    assert (proj / ".claude" / "cache" / "tkit" / "ledger" / "sess-x-start.json").is_file()
+    assert _status(proj, 200_000, transcript_path=str(tr)).endswith("/handover saves $0.17")
+    hand = proj / ".claude" / "cache" / "tkit" / "handover.md"
+    hand.write_text("## Goal\nKeep going.\n")
+    ctx = hook(proj, "session-start", {"session_id": "o1", "source": "clear"})["hookSpecificOutput"]["additionalContext"]
+    assert "tkit map" in ctx and "Keep going" in ctx
+    # [handover] that is not a table: the map still comes, the hint and the status line keep working
+    cfg.write_text(base.replace('profiles = ["cad"]', 'profiles = ["cad"]\nhandover = "x"', 1))
+    hand.write_text("## Goal\nAgain.\n")
+    ctx = hook(proj, "session-start", {"session_id": "o2", "source": "clear"})["hookSpecificOutput"]["additionalContext"]
+    assert "tkit map" in ctx
+    line = _status(proj, 200_000, session_id="o3", transcript_path=str(tr),
+                   prompt_cache={"caching_observed": True, "warm": False, "recache_tokens_if_cold": "many"})
+    assert line.startswith("Opus 5.5 · $1.23 · ctx 200k") and "cache cold: next request $1.60" in line
+    weird = {"model": {"id": "claude-opus-5-5"}, "cost": [1], "context_window": [], "prompt_cache": 3,
+             "session_id": 5, "transcript_path": 7}
+    assert tkit(proj, "statusline", stdin=json.dumps(weird)).strip() == "claude-opus-5-5"
+
+
+def test_install_refuses_settings_that_are_not_an_object(proj: Path):
+    settings = proj / ".claude" / "settings.json"
+    s = json.loads(settings.read_text())
+    s["statusLine"]["padding"] = 2                                       # the user's own tuning of tkit's entry stays
+    settings.write_text(json.dumps(s))
+    installer.main(["update", str(proj)])
+    assert json.loads(settings.read_text())["statusLine"]["padding"] == 2
+    settings.write_text("[]")
+    with pytest.raises(SystemExit):
+        installer.main(["update", str(proj)])
+    assert settings.read_text() == "[]"
+
